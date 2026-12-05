@@ -2,7 +2,7 @@
 
   python -m pip install selenium pillow      (once, ideally in a venv)
   python tools/release.py build
-  python tests/e2e_firefox.py [main] [prompt] [suspend] [control]
+  python tests/e2e_firefox.py [main] [prompt] [suspend] [control] [tab] [cond]
 
 Installs the built zip (extracted, by path) as a temporary add-on in throwaway
 profiles and watches pages served by tests/server.py under made-up host names
@@ -17,9 +17,16 @@ Sessions (all run when none is named):
   prompt   the real toolbar popup and Firefox's real permission prompt: denied,
            then allowed, for exactly one site
   suspend  the background page is stopped by Firefox after 2 s without work:
-           the alarm wakes it and everything is read back from storage
+           the alarm wakes it and everything is read back from storage; a check
+           in a tab keeps it up until it is done, and a tab left open is closed
   control  the same add-on with its content_security_policy line removed: the
            http:// check then fails, which proves the line is needed
+  tab      watches that are checked in a real tab: from the picker, by address
+           and by switching; what the tab reads (styles, web components, pages
+           behind a sign-in), how long it waits, what goes wrong, one tab at a time
+  cond     conditions: how numbers are read (tests/numbers.json), changes that
+           are held back and changes that are news, the forms, the changes
+           page, notifications, export and import
 """
 import json
 import shutil
@@ -71,11 +78,16 @@ def check_now(fx, wid, timeout=15):
     return res
 
 
-def add_by_url(fx, url, name="", selector="", timeout=20):
-    """Add a watch through the form on the dashboard. Returns the watch."""
+def add_by_url(fx, url, name="", selector="", timeout=20, mode="", cond=None):
+    """Add a watch through the form on the dashboard. `cond` is (kind, value as typed). Returns the watch."""
     fx.open_app()
     fx.xjs("document.getElementById('addUrl').value = arguments[0]; document.getElementById('addName').value = arguments[1];"
            "document.getElementById('addSelector').value = arguments[2];", url, name, selector)
+    if mode:
+        Select(fx.d.find_element(By.ID, "addMode")).select_by_value(mode)
+    if cond:
+        Select(fx.d.find_element(By.ID, "addCond")).select_by_value(cond[0])
+        fx.d.find_element(By.ID, "addCondValue").send_keys(cond[1])
     n = len(fx.watches())
     fx.click("#addGo")
     wait(lambda: len(fx.watches()) > n and not fx.xjs("return document.getElementById('addGo').disabled"), timeout, 0.2)
@@ -207,7 +219,8 @@ def session_main(unpacked):
         # an edited line: word-level
         st.news[st.news.index("Ferry timetable updated for winter")] = "Ferry timetable updated for spring"
         res = check_now(fx, news_id)
-        check("check now answers with the outcome", res == {"ok": True, "changed": True, "error": None}, res)
+        check("check now answers with the outcome",
+              res == {"ok": True, "changed": True, "quiet": False, "postponed": False, "error": None}, res)
         check("diff view updates by itself", wait(lambda: len(fx.xtexts("#versions button")) == 2, 5))
         check("diff view: edited line shows the changed words",
               fx.xtexts("#diff .r.chg.old del") == ["winter"] and fx.xtexts("#diff .r.chg.new ins") == ["spring"]
@@ -309,9 +322,9 @@ def session_main(unpacked):
         start_pick(fx, f"{APP}/spa", "Harbour Live")
         check("a part drawn by JavaScript is recognised", pick(fx, "#live", want=("ok", "jsdrawn", "problem")) == "jsdrawn", fx.card())
         c = fx.card()
-        check("and explained, with three ways on",
-              "can't see this part" in c["text"] and "JavaScript" in c["text"]
-              and [b["label"] for b in c["buttons"]] == ["Pick another part", "Watch the whole page", "Cancel"], c)
+        check("and explained, with four ways on: the first is to watch it in a tab",
+              "can't see this part" in c["text"] and "JavaScript" in c["text"] and "background tab" in c["text"]
+              and [b["label"] for b in c["buttons"]] == ["Watch it in a tab", "Pick another part", "Watch the whole page", "Cancel"], c)
         check("nothing was added for it", len(fx.watches()) == n_before)
         fx.card_click("Watch the whole page")
         check("fallback: watch the whole page", wait(lambda: fx.overlay() == "ok", 15), fx.card())
@@ -660,7 +673,14 @@ def session_main(unpacked):
               and "unlocked for everyone" in fx.xtext("main"))
         check_more_addons(fx.api)
         check_milestone_card(fx.api)
-        check("dashboard explains the limits", "JavaScript" in fx.xtext("main") and "without your cookies" in fx.xtext("main"))
+        check("dashboard explains the limits, and that checking in a tab is the exception to them",
+              "JavaScript" in fx.xtext("main") and "without your cookies" in fx.xtext("main")
+              and "Checking in a tab is the exception" in fx.xtext("main") and "history lists it" in fx.xtext("main")
+              and "A condition does not hide anything" in fx.xtext("main"))
+        plain = fx.watches()
+        check("no watch of this run was checked in a tab or had a condition: those are choices",
+              bool(plain) and all(x.get("mode") == "" and x.get("cond") is None and x.get("held") == 0 for x in plain),
+              [(x["name"], x.get("mode"), x.get("cond")) for x in plain])
         every = st.requests(checks=True)
         check("no check in the whole run carried a cookie", len(every) > 60 and all(r["cookie"] is None for r in every), len(every))
         check("every check was a GET", all(r["method"] == "GET" for r in every))
@@ -834,6 +854,36 @@ def session_suspend(unpacked):
         wait(lambda: fx.bg_state() == "stopped", 3.2, 0.1)
         check("second wake-up: the part's change is found too", wait(lambda: fx.by_id(kid)["unread"] == 1, 15, 0.2) and fx.text(kid) == f"{EURO} 18.00",
               fx.by_id(kid))
+
+        # a check in a tab takes several times the idle timeout: the page has to stay up until it is done
+        late = add_by_url(fx, f"{APP}/late", "Gate", "#late", mode="tab", timeout=30) or {}
+        lid = late.get("id")
+        check("a watch that is checked in a tab, added under the 2 s timeout", fx.text(lid) == "Gate opens at 9", late)
+        wait(lambda: fx.bg_state() == "stopped", 15, 0.2)
+        n_tabs = len(fx.tabs())
+        st.late = "Gate opens at 10"
+        fx.set_watches(f"for (const w of list) if (w.id === {json.dumps(lid)}) w.nextCheck = now + 3500;")
+        fx.send("sync")
+        asleep = wait(lambda: fx.bg_state() == "stopped", 3.2, 0.1)
+        t0 = time.time()
+        got = wait(lambda: (lambda x: x if x["unread"] else None)(fx.by_id(lid)), 45, 0.2)
+        took = time.time() - t0
+        check("woken by the alarm, a check in a tab runs to its end, well past the idle timeout",
+              bool(asleep) and bool(got) and fx.text(lid) == "Gate opens at 10" and 8 <= took <= 30, (asleep, got and got["unread"], took))
+        check("its tab is closed and nothing is on record to clean up",
+              wait(lambda: len(fx.tabs()) == n_tabs, 5) and "checkTab" not in fx.session_store(), (len(fx.tabs()), n_tabs, fx.session_store()))
+
+        # a background page that Firefox did stop in the middle of such a check leaves a tab behind
+        wait(lambda: fx.bg_state() == "stopped", 15, 0.2)
+        left = fx.api("""
+          const t = await browser.tabs.create({ url: arguments[0], active: false });
+          await browser.storage.session.set({ checkTab: t.id });
+          return t.id;""", NEWS)
+        check("a check tab is on record while the background page is stopped",
+              fx.bg_state() == "stopped" and left in [t["id"] for t in fx.tabs()] and fx.session_store().get("checkTab") == left, fx.bg_state())
+        fx.send("sync")
+        check("when the background page starts again, it closes the tab that was left open",
+              wait(lambda: left not in [t["id"] for t in fx.tabs()], 8) and "checkTab" not in fx.session_store(), fx.session_store())
     finally:
         fx.quit()
 
@@ -862,7 +912,562 @@ def session_control(unpacked):
         shutil.rmtree(broken, ignore_errors=True)
 
 
-SESSIONS = {"main": session_main, "prompt": session_prompt, "suspend": session_suspend, "control": session_control}
+# ==================================================================== tab
+
+CHECK = "return await browser.runtime.sendMessage({ type: 'watch:check', id: arguments[0] });"
+SAME = {"ok": True, "changed": False, "quiet": False, "postponed": False, "error": None}
+LIVE_LINES = ["Harbour Notices", "Quay 3 is open", "Quay 6 has a new crane", "More notices", "High tide at 14:05", "Pilots on call: two",
+              "Harbour master on duty: Ada"]
+
+
+def tab_runs(log):
+    """What a tab log holds: [(the tab as it opened, ms until it closed)], the most that were open at once, how many stayed open."""
+    still, runs, most = {}, [], 0
+    for e in log:
+        if e["e"] == "open":
+            still[e["id"]] = e
+            most = max(most, len(still))
+        elif e["id"] in still:
+            o = still.pop(e["id"])
+            runs.append((o, e["at"] - o["at"]))
+    return runs, most, len(still)
+
+
+def in_tab(fx, wid, timeout=40):
+    """Wait until a watch has been switched to checks in a tab and has had the first one."""
+    return wait(lambda: (lambda x: x if x and x.get("mode") == "tab" and (x["lastCheck"] or x["error"]) else None)(fx.by_id(wid)), timeout, 0.2)
+
+
+def session_tab(unpacked):
+    """Watches that are checked in a real tab: pages drawn by JavaScript and pages behind a sign-in."""
+    downloads = Path(tempfile.mkdtemp(prefix="heron-dl-"))
+    fx = Fx(unpacked, download_dir=downloads)
+    try:
+        st.reset()
+        # ------------------------------------------------ from the picker
+        fx.page_get(f"{APP}/spa2")
+        start_pick(fx, f"{APP}/spa2", "Harbour Counter")
+        state = pick(fx, "#count", want=("ok", "jsdrawn", "offer", "problem"))
+        c = fx.card() or {}
+        check("a part drawn by JavaScript: the card offers to watch it in a tab, first",
+              state == "jsdrawn" and [b["label"] for b in c.get("buttons", [])] == ["Watch it in a tab", "Pick another part", "Watch the whole page", "Cancel"]
+              and "background tab" in c.get("text", ""), c)
+        loads = len(st.requests("/spa2"))
+        n_tabs = len(fx.tabs())
+        fx.card_click("Watch it in a tab")
+        check("the page confirms", wait(lambda: fx.overlay() == "ok", 15), fx.card())
+        c = fx.card() or {}
+        w = fx.watch(url=f"{APP}/spa2") or {}
+        sid = w.get("id")
+        check("the watch is checked in a tab from now on, and the card says so",
+              w.get("mode") == "tab" and w.get("selector") == "#count" and "background tab" in c.get("text", "") and "17 of 30" in c.get("text", ""),
+              (w.get("mode"), w.get("selector"), c.get("text")))
+        check("its first version is what the user had on screen", fx.text(sid) == "17 of 30" and w.get("error") is None and w.get("warn") is None, fx.text(sid))
+        check("read from the user's own tab: no tab was opened and the page was not loaded again",
+              len(fx.tabs()) == n_tabs and len(st.requests("/spa2")) == loads, (len(fx.tabs()), n_tabs, len(st.requests("/spa2")), loads))
+        close_card(fx)
+
+        # ------------------------------------------- what one check does
+        loads = len(st.requests("/spa2", checks=False))
+        asks = len(st.requests("/spa2", checks=True))
+        before = fx.by_id(sid)["lastCheck"]
+        seen_before = wait(lambda: fx.visits(f"{APP}/spa2") or None, 5) or 0
+        out = fx.tab_log(CHECK, sid)
+        runs, most, left = tab_runs(out["log"])
+        check("a check opens one tab and closes it again", len(runs) == 1 and left == 0 and len(fx.tabs()) == n_tabs, out["log"])
+        tab = runs[0][0] if runs else {}
+        check("the tab is muted and stays in the background", tab.get("muted") is True and tab.get("active") is False, tab)
+        wins = out["windows"]
+        idle = [x for x in wins if x["state"] == "minimized"] or [x for x in wins if not x["focused"]] or wins
+        looking = [x["id"] for x in wins if x["focused"] and x["state"] != "minimized"]
+        check("it opens in a window the user is not looking at", len(wins) == 2 and tab.get("windowId") == idle[0]["id"]
+              and tab.get("windowId") not in looking, (wins, tab.get("windowId")))
+        print("     windows:", wins, "tab in", tab.get("windowId"))
+        check("the page is loaded once, the way a visitor loads it, and Heron asks for nothing itself",
+              len(st.requests("/spa2", checks=False)) == loads + 1 and len(st.requests("/spa2", checks=True)) == asks,
+              (len(st.requests("/spa2", checks=False)), loads, len(st.requests("/spa2", checks=True)), asks))
+        check("nothing changed: nothing saved, nothing reported",
+              out["res"] == SAME and fx.by_id(sid)["lastCheck"] > before and len(fx.versions(sid)) == 1 and fx.badge() == "", out["res"])
+        check("an unchanged page is given two seconds to show something new, then the tab closes",
+              bool(runs) and 2000 <= runs[0][1] <= 6000, runs and runs[0][1])
+        check("a check in a tab is a visit like any other: Firefox's history lists it",
+              seen_before == 1 and wait(lambda: fx.visits(f"{APP}/spa2") == 2, 5), (seen_before, fx.visits(f"{APP}/spa2")))
+        out = fx.tab_log("""
+          const ask = () => browser.runtime.sendMessage({ type: "watch:check", id: arguments[0] });
+          return await Promise.all([ask(), ask()]);""", sid)
+        runs, most, left = tab_runs(out["log"])
+        check("asked for twice at the same moment, a watch is checked once and both get the answer",
+              out["res"] == [SAME, SAME] and len(runs) == 1 and left == 0, (out["res"], len(runs)))
+
+        st.berths = "21 of 30"
+        out = fx.tab_log(CHECK, sid)
+        runs, most, left = tab_runs(out["log"])
+        ws = fx.by_id(sid)
+        check("a change the page draws with JavaScript is found",
+              out["res"]["changed"] is True and fx.text(sid) == "21 of 30" and ws["unread"] == 1 and len(fx.versions(sid)) == 2 and fx.badge() == "1",
+              (out["res"], fx.text(sid)))
+        check("a reading that differs from the saved one is given eight seconds to settle before it counts",
+              len(runs) == 1 and 8000 <= runs[0][1] <= 14000, runs and runs[0][1])
+        fx.open_popup(f"{APP}/spa2", "Harbour Counter")
+        check("the list says that this watch is checked in a tab",
+              "in a tab" in (fx.xtext(fx.row(sid, ".w-meta")) or "")
+              and fx.xjs("return document.querySelector(arguments[0]).dataset.mode", fx.row(sid)) == "tab", fx.xtext(fx.row(sid, ".w-meta")))
+        fx.open_changes(sid)
+        check("so does its changes page", "in a tab" in (fx.xtext("#meta") or ""), fx.xtext("#meta"))
+        fx.send("seen:all")
+
+        # --------------------------------- added by address, filled in late
+        late = add_by_url(fx, f"{APP}/late", "Gate", "#late", mode="tab", timeout=30) or {}
+        lid = late.get("id")
+        check("added by address to be checked in a tab: a part that is filled in late is waited for",
+              late.get("mode") == "tab" and late.get("error") is None and [v["text"] for v in fx.versions(lid)] == ["Gate opens at 9"],
+              (late.get("mode"), late.get("error"), fx.versions(lid)))
+        asked = st.requests("/late", checks=True)
+        check("before its first tab Heron asks once, without cookies, whether the address is a page at all",
+              len(asked) == 1 and asked[0]["cookie"] is None and len(st.requests("/late", checks=False)) == 1,
+              [(r["check"], r["cookie"]) for r in st.requests("/late")])
+        check("the dashboard confirms", "Added" in (fx.xtext("#addMsg") or ""), fx.xtext("#addMsg"))
+        res = check_now(fx, lid, timeout=30)
+        check("the empty moment before it is filled in is not taken for a change",
+              res == SAME and len(fx.versions(lid)) == 1 and len(st.requests("/late", checks=True)) == 1, res)
+        st.late = "Gate opens at 10"
+        res = check_now(fx, lid, timeout=30)
+        check("its change is found", res["changed"] is True and [v["text"] for v in fx.versions(lid)] == ["Gate opens at 9", "Gate opens at 10"],
+              (res, fx.versions(lid)))
+
+        tick = add_by_url(fx, f"{APP}/ticker", "Ticker", "#tick", mode="tab", timeout=40) or {}
+        check("a part that never stops changing does not hold a check up for ever",
+              bool(tick.get("lastCheck")) and (fx.text(tick.get("id")) or "").startswith("tick "), tick and fx.text(tick.get("id")))
+        fx.send("watch:delete", id=tick.get("id"))
+
+        # ------------------------- what a tab sees: styles and web components
+        styled = add_by_url(fx, f"{APP}/styled", "Notices") or {}
+        yid = styled.get("id")
+        bg = fx.text(yid) or ""
+        check("in the background: text that a style sheet hides is read, and what web components draw is not",
+              all(x in bg for x in ("Quay 3 is open", "Quay 4 is closed for repairs", "Quay 5 is reserved", "Quay 7 opens in spring"))
+              and "High tide" not in bg and "Ada" not in bg, bg)
+        fx.open_app(f"#edit={yid}")
+        wait(lambda: fx.xjs("return document.getElementById('editDialog').open"), 5)
+        check("the edit form shows how the watch is checked", fx.xjs("return document.getElementById('editMode').value") == "")
+        Select(fx.d.find_element(By.ID, "editMode")).select_by_value("tab")
+        fx.click("#editSave")
+        check("while the tab is read the form says so", wait(lambda: "background tab" in (fx.xtext("#editMsg") or ""), 3), fx.xtext("#editMsg"))
+        sw = in_tab(fx, yid)
+        check("switching a watch to a tab starts it over",
+              bool(sw) and len(fx.versions(yid)) == 1 and sw["unread"] == 0 and sw["error"] is None
+              and wait(lambda: not fx.xjs("return document.getElementById('editDialog').open"), 5), sw)
+        check("in a tab: what the page hides is left out, and its web components are read, closed ones too",
+              (fx.text(yid) or "").split("\n") == LIVE_LINES, fx.text(yid))
+        st.tide = "15:20"
+        res = check_now(fx, yid, timeout=30)
+        check("a change inside a web component is found", res["changed"] is True and "High tide at 15:20" in fx.text(yid), (res, fx.text(yid)))
+
+        spa = add_by_url(fx, f"{APP}/spa", "Live") or {}
+        pid = spa.get("id")
+        check("a page drawn by a script, watched in the background: next to nothing is seen, and its row offers a tab",
+              (spa.get("warn") or {}).get("code") == "thin"
+              and fx.xtext(fx.row(pid, '.note[data-role="warn"] [data-act="tabmode"]')) == "Check in a tab instead", (spa.get("warn"), fx.text(pid)))
+        fx.click(fx.row(pid, '[data-act="tabmode"]'))
+        sp = in_tab(fx, pid)
+        check("one click later the whole page is read the way it is drawn",
+              bool(sp) and sp["warn"] is None and sp["error"] is None
+              and (fx.text(pid) or "").split("\n") == ["Harbour Live", "Ships in port right now: 42", "Drawn in your browser by a script."], fx.text(pid))
+        check("and the offer is gone from its row", wait(lambda: fx.xjs("return !document.querySelector(arguments[0])", fx.row(pid, '[data-act="tabmode"]')), 5))
+
+        # ------------------------------------------------ behind a sign-in
+        fx.page_get(f"{APP}/setcookie")
+        fx.page_get(f"{APP}/private")
+        start_pick(fx, f"{APP}/private", "Your berth")
+        state = pick(fx, "#berth", want=("ok", "jsdrawn", "offer", "problem"))
+        c = fx.card() or {}
+        check("a part of a page behind a sign-in: the card says why the background can not read it and offers a tab",
+              state == "offer" and [b["label"] for b in c.get("buttons", [])] == ["Watch it in a tab", "Cancel"]
+              and "signed in the way you are" in c.get("text", ""), c)
+        fx.card_click("Watch it in a tab")
+        check("the part is picked from the page the user is signed in to", wait(lambda: fx.overlay() == "ok", 15), fx.card())
+        bw = next((x for x in fx.watches() if x["url"] == f"{APP}/private"), {})
+        check("and read from that page", bw.get("mode") == "tab" and bw.get("selector") == "#berth"
+              and fx.text(bw.get("id")) == "Berth B12, paid until Friday", (bw.get("selector"), fx.text(bw.get("id"))))
+        close_card(fx)
+
+        priv = add_by_url(fx, f"{APP}/private", "My berth") or {}
+        vid = priv.get("id")
+        check("in the background a page behind a sign-in can not be read",
+              (priv.get("error") or {}).get("code") == "login" and fx.versions(vid) == [], priv.get("error"))
+        check("the dashboard says how to watch it anyway", "Check in a tab instead" in (fx.xtext("#addMsg") or ""), fx.xtext("#addMsg"))
+        check("and its row offers it", fx.xtext(fx.row(vid, '.note[data-role="error"] [data-act="tabmode"]')) == "Check in a tab instead")
+        fx.open_popup(f"{APP}/private", "Your berth")
+        check("the popup stays 400 px wide with that offer in a row",
+              fx.xtext(fx.row(vid, '[data-act="tabmode"]')) == "Check in a tab instead"
+              and fx.xjs("return [document.body.offsetWidth, document.body.scrollWidth]") == [400, 400],
+              fx.xjs("return [document.body.offsetWidth, document.body.scrollWidth]"))
+        fx.click(fx.row(vid, '[data-act="tabmode"]'))
+        pv = in_tab(fx, vid)
+        check("in a tab the page is read the way the signed-in user sees it",
+              bool(pv) and pv["error"] is None and fx.text(vid) == "Your berth\nBerth B12, paid until Friday\nSigned in as the harbour master.",
+              (pv and pv["error"], fx.text(vid)))
+        reqs = st.requests("/private")
+        check("only tabs carry the sign-in; Heron's own requests never do",
+              [r["cookie"] for r in reqs if not r["check"]] == ["sid=secret", "sid=secret"]
+              and [r["cookie"] for r in reqs if r["check"]] == [None, None, None], [(r["check"], r["cookie"]) for r in reqs])
+        st.berth = "C3"
+        res = check_now(fx, vid, timeout=30)
+        check("a change behind the sign-in is found", res["changed"] is True and "Berth C3, paid until Friday" in fx.text(vid), (res, fx.text(vid)))
+        fx.send("seen:all")
+        fx.chrome("Services.cookies.removeAll(); return true;")
+        res = check_now(fx, vid, timeout=30)
+        pv = fx.by_id(vid)
+        check("signed out again: the watch says so, and the sign-in page is not taken for a change",
+              res["error"] == "signin" and pv["error"]["code"] == "signin" and pv["unread"] == 0 and len(fx.versions(vid)) == 2
+              and "Berth C3" in fx.text(vid), (res, pv["error"]))
+        fx.open_app()
+        check("its row says what to do, and the toolbar button is flagged at once",
+              "Sign in to the site" in (fx.xtext(fx.row(vid, '.note[data-role="error"]')) or "") and fx.badge() == "!"
+              and fx.xjs("return !document.querySelector(arguments[0])", fx.row(vid, '[data-act="tabmode"]')),
+              (fx.xtext(fx.row(vid, '.note[data-role="error"]')), fx.badge()))
+        fx.page_get(f"{APP}/setcookie")
+        res = check_now(fx, vid, timeout=30)
+        check("signed in again: the problem clears without a false change",
+              res == SAME and fx.by_id(vid)["error"] is None and len(fx.versions(vid)) == 2 and fx.badge() == "", (res, fx.badge()))
+
+        # ---------------------------------------------- problems in a tab
+        fl = add_by_url(fx, f"{SHOP}/flaky", "Status page", mode="tab", timeout=30) or {}
+        fid = fl.get("id")
+        check("a page on a second site, checked in a tab", fx.text(fid) == "Status\nAll systems normal" and pat(SHOP_HOST) in fx.origins(), fx.text(fid))
+        for status, code in ((404, "notfound"), (500, "server")):
+            st.flaky_status = status
+            res = check_now(fx, fid, timeout=30)
+            check(f"an error page ({status}) in a tab is a problem of the watch, not a change",
+                  res["error"] == code and fx.by_id(fid)["error"]["code"] == code and len(fx.versions(fid)) == 1, (res, fx.by_id(fid)["error"]))
+        st.flaky_status = 200
+        res = check_now(fx, fid, timeout=30)
+        check("and when the page is back that is no change either", res == SAME and fx.by_id(fid)["error"] is None, res)
+
+        away = add_by_url(fx, f"{APP}/away", "Moved", mode="tab", timeout=40) or {}
+        check("an address that forwards to another site: Heron's tab may not read there, and the watch says so",
+              (away.get("error") or {}).get("code") == "offsite" and fx.versions(away.get("id")) == [] and pat(MISC_HOST) not in fx.origins(),
+              away.get("error"))
+        fx.send("watch:delete", id=away.get("id"))
+        for path in ("/file.zip", "/image.png"):
+            x = add_by_url(fx, APP + path, "Not a page", mode="tab", timeout=30) or {}
+            check(f"{path} to be checked in a tab: recognised before any tab is opened for it",
+                  (x.get("error") or {}).get("code") == "type" and st.requests(path, checks=False) == [],
+                  (x.get("error"), len(st.requests(path, checks=False))))
+            fx.send("watch:delete", id=x.get("id"))
+        check("so nothing was downloaded", list(downloads.iterdir()) == [], list(downloads.iterdir()))
+        gone = add_by_url(fx, GONE, "Gone site", mode="tab", timeout=60) or {}
+        check("a site that does not answer is a network problem in a tab too, and is tried again sooner",
+              (gone.get("error") or {}).get("code") == "network" and 9 * 60000 <= gone["nextCheck"] - gone["lastCheck"] <= 11 * 60000,
+              gone.get("error"))
+        fx.send("watch:delete", id=gone.get("id"))
+
+        # ---------------------------------- the user closes Heron's tab
+        before = fx.by_id(sid)
+        out = fx.api("""
+          const shut = (t) => { browser.tabs.remove(t.id); };
+          browser.tabs.onCreated.addListener(shut);
+          try { return await browser.runtime.sendMessage({ type: "watch:check", id: arguments[0] }); }
+          finally { browser.tabs.onCreated.removeListener(shut); }""", sid)
+        after = fx.by_id(sid)
+        check("the user closes Heron's tab in the middle of a check: the check is put off, and that is no problem of the watch",
+              out == {**SAME, "postponed": True} and after["error"] is None and after["lastCheck"] == before["lastCheck"]
+              and 0 < after["nextCheck"] - time.time() * 1000 <= 10 * 60000 + 2000, (out, after["error"], after["nextCheck"] - time.time() * 1000))
+
+        # ------------------------------------------------ one tab at a time
+        ids = [x["id"] for x in fx.watches()]
+        before = {x["id"]: x["lastCheck"] for x in fx.watches()}
+        tabbed = [x for x in fx.watches() if x.get("mode") == "tab"]
+        out = fx.tab_log("return await browser.runtime.sendMessage({ type: 'check:all' });")
+        runs, most, left = tab_runs(out["log"])
+        check("Check all now: every watch that is checked in a tab gets its tab, one after the other, never two at once",
+              isinstance(out["res"], dict) and out["res"].get("checked") == len(ids) and len(runs) == len(tabbed) >= 6 and most == 1 and left == 0
+              and all(x["lastCheck"] > before[x["id"]] for x in fx.watches()), (out["res"], len(runs), len(tabbed), most, left))
+        check("no tab is left behind and nothing is on record to clean up", len(fx.tabs()) == n_tabs and "checkTab" not in fx.session_store(),
+              (len(fx.tabs()), n_tabs, fx.session_store()))
+        check("the part behind the sign-in was read in its tab as well", fx.text(bw.get("id")) == "Berth C3, paid until Friday", fx.text(bw.get("id")))
+        every = st.requests(checks=True)
+        check("no request of Heron's own in this run carried a cookie", len(every) >= 8 and all(r["cookie"] is None for r in every), len(every))
+    finally:
+        fx.quit()
+        shutil.rmtree(downloads, ignore_errors=True)
+
+
+# =================================================================== cond
+
+LOGIC = [
+    ({"kind": "has", "value": "in stock"}, "Blue Kettle\nIn  Stock today", True),
+    ({"kind": "has", "value": "kettle in"}, "Blue Kettle\nIn stock", True),
+    ({"kind": "has", "value": "in stock"}, "Sold out", False),
+    ({"kind": "lacks", "value": "Sold out"}, "In stock", True),
+    ({"kind": "lacks", "value": "sold OUT"}, "Sold out", False),
+    ({"kind": "below", "value": 20}, "€ 19.50", True),
+    ({"kind": "below", "value": 20}, "€ 20.00", False),
+    ({"kind": "above", "value": 20}, "€ 20.01", True),
+    ({"kind": "above", "value": 20}, "€ 19.99", False),
+    ({"kind": "below", "value": 20}, "Sold out", False),
+    ({"kind": "below", "value": "19,99"}, "19.98", True),
+    ({"kind": "below", "value": 1300}, "1.299,00 €", True),
+    ({"kind": "above", "value": 1000}, "$1,299.00", True),
+    (None, "anything", True),
+    ({"kind": "equals", "value": 5}, "anything", True),
+    ({"kind": "has", "value": "   "}, "anything", True),
+    ({"kind": "below", "value": "cheap"}, "anything", True),
+]
+
+
+def cond_tags(w):
+    return (w["name"], w.get("mode") or "", json.dumps(w.get("cond"), sort_keys=True))
+
+
+def session_cond(unpacked):
+    """Conditions: a watch that speaks up only when its text, or its number, is what the user waits for."""
+    downloads = Path(tempfile.mkdtemp(prefix="heron-dl-"))
+    fx = Fx(unpacked, download_dir=downloads)
+    try:
+        st.reset()
+        # ---------------------------------------- how numbers are read
+        cases = json.loads((Path(__file__).resolve().parent / "numbers.json").read_text(encoding="utf-8"))
+        got = fx.api("""
+          const m = await import("/shared/condition.js");
+          return arguments[0].map((c) => { const n = m.firstNumber(c[0]); return n ? [n.value, n.raw] : [null, null]; });""", cases)
+        got = got if isinstance(got, list) else []
+        wrong = [(c[0], g) for c, g in zip(cases, got) if g != [c[1], c[2]]]
+        check(f"numbers are read the way people write them: {len(cases)} cases, in Firefox", len(got) == len(cases) >= 45 and not wrong, wrong[:6] or got)
+        got = fx.api("""
+          const m = await import("/shared/condition.js");
+          return arguments[0].map((c) => m.conditionMet(m.normalizeCondition(c[0]), c[1]));""", [list(c[:2]) for c in LOGIC])
+        check("contains, does not contain, below, above; a condition that can not be used is none",
+              got == [c[2] for c in LOGIC], got)
+
+        # ------------------------------------------- a price to wait for
+        fx.open_app()
+        opts = fx.xjs("return [...document.getElementById('addCond').options].map((o) => [o.value, o.textContent]);")
+        check("the add form offers the conditions in plain words",
+              opts == [["", "about every change"], ["has", "only when it contains"], ["lacks", "only when it does not contain"],
+                       ["below", "only when its number is below"], ["above", "only when its number is above"]]
+              and fx.xjs("return document.getElementById('addCondValue').hidden") is True, opts)
+        fx.xjs("document.getElementById('addUrl').value = arguments[0]; document.getElementById('addName').value = 'Kettle';"
+               "document.getElementById('addSelector').value = '#price';", KETTLE)
+        Select(fx.d.find_element(By.ID, "addCond")).select_by_value("below")
+        check("a number condition asks for the number and says which number of the text it means",
+              fx.xjs("return document.getElementById('addCondValue').hidden") is False
+              and "first number with a currency sign" in (fx.xtext("#addCondNote") or ""), fx.xtext("#addCondNote"))
+        fx.click("#addGo")
+        check("a condition without its number is refused",
+              wait(lambda: "Enter a number" in (fx.xtext("#addMsg") or ""), 3) and fx.watches() == [], fx.xtext("#addMsg"))
+        box = fx.d.find_element(By.ID, "addCondValue")
+        box.send_keys("cheap")
+        fx.click("#addGo")
+        time.sleep(1.0)
+        check("so is a number that is none", "Enter a number" in (fx.xtext("#addMsg") or "") and fx.watches() == [], fx.xtext("#addMsg"))
+        box.clear()
+        box.send_keys("20")
+        fx.click("#addGo")
+        kettle = wait(lambda: (lambda x: x if x and x.get("lastCheck") else None)(fx.watch(url=KETTLE)), 20) or {}
+        kid = kettle.get("id")
+        check("the watch is added with its condition",
+              kettle.get("cond") == {"kind": "below", "value": 20} and kettle.get("held") == 0 and kettle.get("mode") == ""
+              and fx.text(kid) == f"{EURO} 24.99", kettle)
+        check("the form is cleared for the next watch",
+              wait(lambda: fx.xjs("return ['addCond', 'addCondValue', 'addMode'].map((i) => document.getElementById(i).value)"
+                                  ".concat(document.getElementById('addCondValue').hidden);") == ["", "", "", True], 5))
+        check("its row says what it waits for", fx.xtext(fx.row(kid, '[data-role="cond"]')) == "Only when it shows a number below 20",
+              fx.xtext(fx.row(kid, '[data-role="cond"]')))
+
+        st.price = f"{EURO} 22.00"
+        res = check_now(fx, kid)
+        k = fx.by_id(kid)
+        check("a change that does not meet the condition is saved, but is no news",
+              res == {**SAME, "quiet": True} and fx.text(kid) == f"{EURO} 22.00" and len(fx.versions(kid)) == 2 and k["changes"] == 1
+              and k["unread"] == 0 and k["held"] == 1 and fx.badge() == "" and not (fx.store("stats").get("stats") or {}).get("changes"),
+              (res, k["unread"], k["held"], fx.badge(), fx.store("stats")))
+        check("its row says that a change was held back, not that nothing changed",
+              wait(lambda: fx.xtext(fx.row(kid, '[data-role="cond"]')) == "Only when it shows a number below 20 · 1 change held back", 5)
+              and fx.xtext(fx.row(kid, ".chip")) == "Waiting", (fx.xtext(fx.row(kid, '[data-role="cond"]')), fx.xtext(fx.row(kid, ".chip"))))
+
+        # ------------------------------------------- news and no news
+        fx.click("#notify")
+        wait(lambda: (fx.store("settings").get("settings") or {}).get("notify") is True, 5)
+        deals = add_by_url(fx, DEALS, "Deals", ".deals", cond=("below", "19")) or {}
+        did = deals.get("id")
+        check("a condition on a longer text looks at its first number",
+              fx.text(did) == "Teapot 18.00\nMug set 12.50\nTray 9.00" and deals.get("cond") == {"kind": "below", "value": 19}, (fx.text(did), deals.get("cond")))
+        st.price = f"{EURO} 21.00"
+        fx.set_watches(f"for (const w of list) if (w.id === {json.dumps(kid)}) w.nextCheck = now - 1000;")
+        fx.send("sync")
+        wait(lambda: fx.by_id(kid)["held"] == 2, 15)
+        time.sleep(0.7)
+        check("found by the schedule: saved again, and still no notification",
+              fx.by_id(kid)["held"] == 2 and fx.by_id(kid)["unread"] == 0 and len(fx.versions(kid)) == 3 and fx.badge() == ""
+              and fx.api("return Object.keys(await browser.notifications.getAll());") == [], fx.by_id(kid))
+        st.price = f"{EURO} 19.50"
+        st.deals = [("Teapot", "18.00"), ("Mug set", "12.50"), ("Tray", "8.00")]
+        fx.set_watches("for (const w of list) w.nextCheck = now - 1000;")
+        fx.send("sync")
+        wait(lambda: fx.by_id(kid)["unread"] == 1 and fx.by_id(did)["unread"] == 1, 20)
+        notes = wait(lambda: (lambda n: n if len(n) >= 2 else None)(fx.api("return await browser.notifications.getAll();")), 5) or {}
+        by = {key.split(":")[1]: v for key, v in notes.items() if key.startswith("change:")}
+        check("the change that meets the condition is news: counted, on the toolbar button, notified",
+              fx.by_id(kid)["unread"] == 1 and fx.by_id(kid)["held"] == 2 and fx.badge() == "2"
+              and by.get(kid, {}).get("title") == "Changed: Kettle" and by.get(kid, {}).get("message") == "21.00 → 19.50", (fx.badge(), by))
+        check("where the changed line does not show it, the notification names the number the condition looked at",
+              by.get(did, {}).get("message") == "Now 18.00. 9.00 → 8.00", by.get(did))
+        fx.api("for (const k of Object.keys(await browser.notifications.getAll())) await browser.notifications.clear(k); return true;")
+        check("only changes that were news count in the totals", (fx.store("stats").get("stats") or {}).get("changes") == 2, fx.store("stats"))
+
+        # ------------------------------------------------ the changes page
+        fx.open_changes(kid)
+        check("the changes page names the condition",
+              "only when the watched text then shows a number below 20" in (fx.xtext("#cond") or ""), fx.xtext("#cond"))
+        tags = fx.xjs("return [...document.querySelectorAll('#versions li')].map((li) => [!!li.querySelector('.new'), !!li.querySelector('.quiet')]);")
+        check("it lists every change as new since the last look, and marks the ones that did not meet the condition",
+              tags == [[True, False], [True, True], [True, True]] and fx.xtexts("#versions .quiet") == ["not met", "not met"], tags)
+        check("opening it marks everything as seen, the held-back changes too",
+              wait(lambda: fx.by_id(kid)["unread"] == 0 and fx.by_id(kid)["held"] == 0, 5), fx.by_id(kid))
+        st.price = f"{EURO} 23.00"
+        fx.click("#check")
+        check("Check now on that page says when a change is not what the watch waits for",
+              wait(lambda: fx.xtext("#checkMsg") == "It changed, but not to what this watch waits for.", 15) and len(fx.versions(kid)) == 5,
+              fx.xtext("#checkMsg"))
+
+        # ------------------------------------------------- the edit form
+        fx.open_app()
+        st.price = f"{EURO} 24.00"
+        check_now(fx, kid)
+        check("one more change is held back", fx.by_id(kid)["held"] == 1, fx.by_id(kid))
+        fx.open_app(f"#edit={kid}")
+        wait(lambda: fx.xjs("return document.getElementById('editDialog').open"), 5)
+        check("the edit form shows the condition, and what Heron reads from the saved text right now",
+              fx.xjs("return ['editCond', 'editCondValue', 'editMode'].map((i) => document.getElementById(i).value);") == ["below", "20", ""]
+              and wait(lambda: (fx.xtext("#editCondNote") or "").startswith("Heron reads 24.00 from the watched text right now."), 5),
+              fx.xtext("#editCondNote"))
+        Select(fx.d.find_element(By.ID, "editCond")).select_by_value("above")
+        box = fx.d.find_element(By.ID, "editCondValue")
+        box.clear()
+        fx.click("#editSave")
+        check("saving a condition without its value is refused",
+              "Enter a number" in (fx.xtext("#editMsg") or "") and fx.xjs("return document.getElementById('editDialog').open")
+              and fx.by_id(kid)["cond"] == {"kind": "below", "value": 20}, fx.xtext("#editMsg"))
+        box.send_keys("22,5")
+        fx.click("#editSave")
+        check("a new condition is saved, and what was held back under the old one no longer counts",
+              wait(lambda: fx.by_id(kid)["cond"] == {"kind": "above", "value": 22.5}, 5) and fx.by_id(kid)["held"] == 0
+              and len(fx.versions(kid)) == 6, fx.by_id(kid))
+        check("its row follows", wait(lambda: fx.xtext(fx.row(kid, '[data-role="cond"]')) == "Only when it shows a number above 22.5", 5)
+              and fx.xtext(fx.row(kid, ".chip")) == "No change", (fx.xtext(fx.row(kid, '[data-role="cond"]')), fx.xtext(fx.row(kid, ".chip"))))
+        st.price = f"{EURO} 25.00"
+        res = check_now(fx, kid)
+        check("and it is the new condition that counts", res["changed"] is True and fx.by_id(kid)["unread"] == 1, res)
+
+        # ----------------------------------------------- words to wait for
+        stock = add_by_url(fx, KETTLE, "Kettle stock", ".stock", cond=("has", "in stock")) or {}
+        tid = stock.get("id")
+        check("a text condition is kept as typed",
+              stock.get("cond") == {"kind": "has", "value": "in stock"}
+              and fx.xtext(fx.row(tid, '[data-role="cond"]')) == "Only when it contains “in stock”", stock.get("cond"))
+        st.stock = "Sold out"
+        res = check_now(fx, tid)
+        check("contains: a change to something else is held back", res == {**SAME, "quiet": True} and fx.by_id(tid)["held"] == 1, res)
+        st.stock = "Back IN  STOCK on Friday"
+        res = check_now(fx, tid)
+        check("contains: upper and lower case and the spacing do not matter", res["changed"] is True and fx.by_id(tid)["unread"] == 1, res)
+        fx.open_app(f"#edit={tid}")
+        wait(lambda: fx.xjs("return document.getElementById('editDialog').open"), 5)
+        check("the edit form says whether the saved text meets a text condition",
+              wait(lambda: (fx.xtext("#editCondNote") or "").startswith("The watched text contains this right now."), 5), fx.xtext("#editCondNote"))
+        Select(fx.d.find_element(By.ID, "editCond")).select_by_value("lacks")
+        box = fx.d.find_element(By.ID, "editCondValue")
+        box.clear()
+        fx.click("#editSave")
+        check("a text condition without words is refused", "Enter the word" in (fx.xtext("#editMsg") or ""), fx.xtext("#editMsg"))
+        box.send_keys("Sold out")
+        check("the note follows the typing", (fx.xtext("#editCondNote") or "").startswith("The watched text does not contain this right now."),
+              fx.xtext("#editCondNote"))
+        fx.click("#editSave")
+        wait(lambda: fx.by_id(tid)["cond"] == {"kind": "lacks", "value": "Sold out"}, 5)
+        st.stock = "Sold out until May"
+        res = check_now(fx, tid)
+        check("does not contain: held back while the words are there",
+              res == {**SAME, "quiet": True} and fx.by_id(tid)["held"] == 1 and fx.by_id(tid)["unread"] == 1, (res, fx.by_id(tid)["cond"]))
+        st.stock = "Only 2 left"
+        res = check_now(fx, tid)
+        check("does not contain: news once they are gone", res["changed"] is True and fx.by_id(tid)["unread"] == 2, res)
+        fx.send("watch:update", id=tid, patch={"cond": {"kind": "has", "value": "x" * 300}})
+        fx.open_popup(NEWS, "Harbour News")
+        check("a long condition is cut at 200 characters and does not widen the popup",
+              len(fx.by_id(tid)["cond"]["value"]) == 200 and fx.xjs("return [document.body.offsetWidth, document.body.scrollWidth]") == [400, 400],
+              fx.xjs("return [document.body.offsetWidth, document.body.scrollWidth]"))
+        fx.send("watch:update", id=tid, patch={"cond": None})
+        st.stock = "Sold out"
+        res = check_now(fx, tid)
+        check("without a condition every change is news again",
+              res["changed"] is True and fx.by_id(tid)["cond"] is None
+              and wait(lambda: fx.xjs("return !document.querySelector(arguments[0])", fx.row(tid, '[data-role="cond"]')), 5), res)
+
+        # ------------------- in a tab, with a condition, and the backup file
+        berths = add_by_url(fx, f"{APP}/spa2", "Berths", "#count", mode="tab", cond=("above", "20"), timeout=30) or {}
+        bid = berths.get("id")
+        check("a watch can be checked in a tab and have a condition",
+              berths.get("mode") == "tab" and berths.get("cond") == {"kind": "above", "value": 20} and fx.text(bid) == "17 of 30", berths)
+        st.berths = "19 of 30"
+        res = check_now(fx, bid, timeout=30)
+        check("in a tab too, a change that does not meet the condition is held back",
+              res == {**SAME, "quiet": True} and fx.by_id(bid)["held"] == 1 and fx.text(bid) == "19 of 30", res)
+        st.berths = "24 of 30"
+        res = check_now(fx, bid, timeout=30)
+        check("and one that meets it is news", res["changed"] is True and fx.by_id(bid)["unread"] == 1, res)
+        add_by_url(fx, NEWS, "News")
+        fx.open_app()
+        fx.click("#exportGo")
+        files = wait(lambda: [p for p in downloads.glob("heron-watches-*.json") if p.stat().st_size > 0], 10)
+        data = json.loads(files[0].read_text(encoding="utf-8")) if files else {}
+        by_name = {x["name"]: x for x in data.get("watches", [])}
+        check("the export carries how a watch is checked and what it waits for, and nothing more for a plain watch",
+              by_name.get("Berths", {}).get("mode") == "tab" and by_name.get("Berths", {}).get("cond") == {"kind": "above", "value": 20}
+              and by_name.get("Kettle", {}).get("cond") == {"kind": "above", "value": 22.5} and "mode" not in by_name.get("Kettle", {"mode": 1})
+              and by_name.get("Deals", {}).get("cond") == {"kind": "below", "value": 19}
+              and sorted(by_name.get("News", {})) == ["interval", "name", "paused", "selector", "url"]
+              and sorted(by_name.get("Kettle stock", {})) == ["interval", "name", "paused", "selector", "url"], data.get("watches"))
+        before = sorted(cond_tags(x) for x in fx.watches())
+        for x in fx.watches():
+            fx.send("watch:delete", id=x["id"])
+        fx.open_app()
+        fx.d.find_element(By.ID, "importFile").send_keys(str(files[0]))
+        check("the import preview says that one of the watches opens a tab, with the user's sign-in",
+              wait(lambda: not fx.xjs("return document.getElementById('importPreview').hidden"), 5)
+              and "One of them is checked in a tab, which opens the page with your sign-in for that site." in fx.xtext("#importText"),
+              fx.xtext("#importText"))
+        fx.click("#importGo")
+        wait(lambda: len(fx.watches()) == len(before), 10)
+        check("import brings every watch back with its way of checking and its condition",
+              len(before) == 5 and sorted(cond_tags(x) for x in fx.watches()) == before, sorted(cond_tags(x) for x in fx.watches()))
+        check("imported watches get their first version, the one in a tab too",
+              wait(lambda: all(x["lastCheck"] for x in fx.watches()), 60, 0.3) and fx.text((fx.watch(name="Berths") or {}).get("id")) == "24 of 30",
+              [(x["name"], x["lastCheck"], x["error"]) for x in fx.watches()])
+        odd = downloads / "odd.json"
+        odd.write_text(json.dumps({"kind": "heron-watch-list", "version": 1, "watches": [
+            {"name": "Odd", "url": f"{MISC}/table", "selector": "", "interval": 60, "mode": "window", "cond": {"kind": "equals", "value": 3}},
+            {"name": "Odd 2", "url": f"{MISC}/notes.txt", "cond": {"kind": "below", "value": "cheap"}},
+        ]}), encoding="utf-8")
+        fx.d.find_element(By.ID, "importFile").send_keys(str(odd))
+        wait(lambda: not fx.xjs("return document.getElementById('importPreview').hidden"), 5)
+        shown = fx.xtext("#importText")
+        fx.click("#importGo")
+        o1 = wait(lambda: fx.watch(name="Odd"), 10) or {}
+        o2 = wait(lambda: fx.watch(name="Odd 2"), 10) or {}
+        check("a file with an unknown way of checking or a condition that can not be used: the watches come in plain",
+              "checked in a tab" not in shown and o1.get("mode") == "" and o1.get("cond", 1) is None and o2.get("mode") == ""
+              and o2.get("cond", 1) is None, (shown, o1, o2))
+        every = st.requests(checks=True)
+        check("no request of Heron's own in this run carried a cookie", len(every) > 15 and all(r["cookie"] is None for r in every), len(every))
+    finally:
+        fx.quit()
+        shutil.rmtree(downloads, ignore_errors=True)
+
+
+SESSIONS = {"main": session_main, "prompt": session_prompt, "suspend": session_suspend, "control": session_control,
+            "tab": session_tab, "cond": session_cond}
 
 
 def check_more_addons(api):

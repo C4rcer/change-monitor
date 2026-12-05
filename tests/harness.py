@@ -196,6 +196,60 @@ class Fx:
     def alarms(self):
         return self.api("return await browser.alarms.getAll();")
 
+    def tabs(self):
+        """Every open tab, the way the add-on sees it."""
+        return self.api("""
+          return (await browser.tabs.query({})).map((t) => ({
+            id: t.id, windowId: t.windowId, index: t.index, active: t.active, url: t.url || "",
+            muted: !!(t.mutedInfo && t.mutedInfo.muted),
+          }));""")
+
+    def session_store(self):
+        return self.api("return await browser.storage.session.get(null);")
+
+    def visits(self, url):
+        """How many visits Firefox's history holds for an address."""
+        self.to_page()
+        with self.d.context("chrome"):
+            return self.d.execute_async_script("""
+              const [url, done] = arguments;
+              const { PlacesUtils } = ChromeUtils.importESModule("resource://gre/modules/PlacesUtils.sys.mjs");
+              PlacesUtils.history.fetch(url, { includeVisits: true }).then((p) => done(p ? p.visits.length : 0), (e) => done("ERR " + e));
+            """, url)
+
+    def tab_log(self, code, *args):
+        """Run async add-on code and report which tabs were opened and closed while it ran.
+
+        Returns { res, log, windows }: `log` holds { e: "open" | "close", at (ms), id, ... } in order,
+        an "open" entry also the window, whether the tab was put in front and whether it is muted
+        (asked from Firefox right after it opened); `windows` is every normal window as it was before.
+        """
+        return self.api("""
+          const log = [];
+          const t0 = Date.now();
+          const me = await browser.tabs.getCurrent();
+          const windows = (await browser.windows.getAll({ windowTypes: ["normal"] }))
+            .map((w) => ({ id: w.id, focused: w.focused, state: w.state, own: w.id === me.windowId }));
+          const onOpen = (t) => {
+            const row = { e: "open", at: Date.now() - t0, id: t.id, windowId: t.windowId, active: t.active, muted: null };
+            log.push(row);
+            browser.tabs.get(t.id).then((now) => {
+              row.muted = !!(now.mutedInfo && now.mutedInfo.muted);
+              row.active = row.active || now.active;
+            }, () => {});
+          };
+          const onClose = (id) => log.push({ e: "close", at: Date.now() - t0, id });
+          browser.tabs.onCreated.addListener(onOpen);
+          browser.tabs.onRemoved.addListener(onClose);
+          try {
+            const res = await (async () => { """ + code + """ })();
+            await new Promise((r) => setTimeout(r, 400));
+            return { res, log, windows };
+          } finally {
+            browser.tabs.onCreated.removeListener(onOpen);
+            browser.tabs.onRemoved.removeListener(onClose);
+          }""", *args)
+
     def page_tab_id(self):
         return self.api("""
           const me = await browser.tabs.getCurrent();
@@ -254,7 +308,7 @@ class Fx:
 
     # ---- the page under test
     def overlay(self):
-        """State of Heron's in-page overlay: None, "picking", "busy", "ok", "problem" or "jsdrawn"."""
+        """State of Heron's in-page overlay: None, "picking", "busy", "ok", "problem", "jsdrawn" or "offer"."""
         return self.js("const h = document.querySelector('[data-heron-overlay]'); return h ? h.getAttribute('data-heron-overlay') : null;")
 
     def card(self):

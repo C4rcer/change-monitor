@@ -5,6 +5,7 @@ import { renderMoreAddons } from "../shared/more-addons.js";
 import { DEFAULT_SETTINGS, KEYS, LIMITS } from "../shared/config.js";
 import { isWatchable, originPattern, hostOf, fillIntervals, clampInterval, send } from "../shared/util.js";
 import { createList } from "../shared/list.js";
+import { KIND_LABELS, normalizeCondition, conditionNow } from "../shared/condition.js";
 
 const $ = (id) => document.getElementById(id);
 const EXPORT_KIND = "heron-watch-list";
@@ -13,6 +14,7 @@ let watches = [];
 let settings = { ...DEFAULT_SETTINGS };
 let editing = null; // id of the watch in the edit dialog
 let importing = null; // watches read from a file, waiting for "Import"
+let editText = null; // the text Heron last saved for the watch in the edit dialog, if any
 
 const list = createList($("list"), {
   openTab: (url) => browser.tabs.create({ url }),
@@ -59,6 +61,69 @@ function askFor(urls) {
   }
 }
 
+// ------------------------------------------------------------ the condition
+
+/**
+ * The "Tell me" row of a form: a menu of conditions and, for all but the first,
+ * a value. `textFor` gives the text the watch has saved (null when there is
+ * none), so the row can say what the condition makes of it right now.
+ */
+function condRow(prefix, textFor) {
+  const kind = $(prefix + "Cond");
+  const value = $(prefix + "CondValue");
+  const note = $(prefix + "CondNote");
+  for (const [v, label] of KIND_LABELS) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = label;
+    kind.append(o);
+  }
+  const numeric = () => kind.value === "below" || kind.value === "above";
+  const read = () => (kind.value ? normalizeCondition({ kind: kind.value, value: value.value }) : null);
+  const refresh = () => {
+    value.hidden = !kind.value;
+    value.placeholder = numeric() ? "a number, for example 20" : "a word or a few words";
+    value.inputMode = numeric() ? "decimal" : "text";
+    const text = textFor ? textFor() : null;
+    let say = "";
+    if (numeric()) {
+      say = text == null
+        ? "Heron looks at the first number with a currency sign next to it, or else at the first number. This works best with a watch on one part, such as a price."
+        : conditionNow({ kind: kind.value, value: 0 }, text) + " That is the first number with a currency sign next to it, or else the first number.";
+    } else if (kind.value) {
+      const cond = read();
+      say = cond && text != null ? conditionNow(cond, text) + " Upper and lower case do not matter." : "Upper and lower case do not matter.";
+    }
+    note.textContent = say;
+    note.hidden = !say;
+  };
+  kind.addEventListener("change", () => {
+    refresh();
+    if (kind.value) value.focus();
+  });
+  value.addEventListener("input", refresh);
+  refresh();
+  return {
+    refresh,
+    set(cond) {
+      const c = normalizeCondition(cond);
+      kind.value = c ? c.kind : "";
+      value.value = c ? String(c.value) : "";
+      refresh();
+    },
+    /** { cond } (null: every change), or { error } when the value is missing or no number. */
+    get() {
+      if (!kind.value) return { cond: null };
+      const c = read();
+      if (c) return { cond: c };
+      return { error: numeric() ? "Enter a number for the condition, for example 20." : "Enter the word or words the condition should look for." };
+    },
+  };
+}
+
+const addCond = condRow("add", null);
+const editCond = condRow("edit", () => editText);
+
 // ---------------------------------------------------------------- add by URL
 
 function normalUrl(raw) {
@@ -83,6 +148,9 @@ $("addForm").addEventListener("submit", async (e) => {
   const selector = $("addSelector").value.trim();
   if (!isWatchable(url)) return show("addMsg", "Enter the address of a web page, for example https://example.com/news.", "warn");
   if (!validSelector(selector)) return show("addMsg", "That CSS selector is not valid.", "warn");
+  const told = addCond.get();
+  if (told.error) return show("addMsg", told.error, "warn");
+  const mode = $("addMode").value === "tab" ? "tab" : "";
   const asked = askFor([url]); // still inside the click
   $("addGo").disabled = true;
   show("addMsg", "Saving the page as it is now…", "");
@@ -91,12 +159,16 @@ $("addForm").addEventListener("submit", async (e) => {
     $("addGo").disabled = false;
     return show("addMsg", `Nothing was added: Heron needs access to ${hostOf(url)} to check it in the background.`, "warn");
   }
-  const res = await send("watch:add", { spec: { url, name: $("addName").value, selector, interval: clampInterval($("addEvery").value) } });
+  const res = await send("watch:add", {
+    spec: { url, name: $("addName").value, selector, interval: clampInterval($("addEvery").value), mode, cond: told.cond },
+  });
   $("addGo").disabled = false;
   if (res.ok) {
     $("addUrl").value = "";
     $("addName").value = "";
     $("addSelector").value = "";
+    $("addMode").value = "";
+    addCond.set(null);
     show("addMsg", res.warn || "Added. The page as it is now is the starting point.", res.warn ? "warn" : "ok");
   } else {
     show("addMsg", [res.title, res.text].filter(Boolean).join(". ") || "Could not add the watch.", "warn");
@@ -113,8 +185,19 @@ function openEdit(id) {
   $("editName").value = w.name;
   $("editUrl").value = w.url;
   $("editSelector").value = w.selector || "";
+  $("editMode").value = w.mode === "tab" ? "tab" : "";
   fillIntervals($("editEvery"), w.interval);
   show("editMsg", "");
+  // What the condition would make of the text as it was last saved.
+  editText = null;
+  editCond.set(w.cond);
+  const key = KEYS.snap(id);
+  browser.storage.local.get(key).then((got) => {
+    const versions = got[key] && Array.isArray(got[key].versions) ? got[key].versions : [];
+    if (editing !== id || !versions.length) return;
+    editText = versions[versions.length - 1].text;
+    editCond.refresh();
+  }, () => {});
   const d = $("editDialog");
   if (!d.open) d.showModal();
 }
@@ -140,14 +223,21 @@ $("editSave").addEventListener("click", async () => {
   const selector = $("editSelector").value.trim();
   if (!isWatchable(url)) return show("editMsg", "Enter the address of a web page (http or https).", "warn");
   if (!validSelector(selector)) return show("editMsg", "That CSS selector is not valid.", "warn");
+  const told = editCond.get();
+  if (told.error) return show("editMsg", told.error, "warn");
   if (originPattern(url) !== originPattern(w.url)) {
     const granted = await askFor([url]); // a new site: ask for it, inside this click
     if (!granted) return show("editMsg", `Not saved: Heron needs access to ${hostOf(url)} to check it.`, "warn");
   }
   $("editSave").disabled = true;
+  const mode = $("editMode").value === "tab" ? "tab" : "";
+  // Another address, part or way of checking starts the watch over, and that takes a moment (in a tab: a few seconds).
+  if (url !== w.url || selector !== (w.selector || "") || mode !== (w.mode || "")) {
+    show("editMsg", mode === "tab" ? "Reading the page in a background tab…" : "Saving the page as it is now…", "");
+  }
   const res = await send("watch:update", {
     id: w.id,
-    patch: { name: $("editName").value, url, selector, interval: clampInterval($("editEvery").value) },
+    patch: { name: $("editName").value, url, selector, interval: clampInterval($("editEvery").value), mode, cond: told.cond },
   });
   $("editSave").disabled = false;
   if (res.ok) return closeEdit();
@@ -191,7 +281,15 @@ $("exportGo").addEventListener("click", () => {
     kind: EXPORT_KIND,
     version: 1,
     exported: new Date().toISOString(),
-    watches: watches.map((w) => ({ name: w.name, url: w.url, selector: w.selector || "", interval: w.interval, paused: !!w.paused })),
+    watches: watches.map((w) => ({
+      name: w.name,
+      url: w.url,
+      selector: w.selector || "",
+      interval: w.interval,
+      paused: !!w.paused,
+      ...(w.mode === "tab" ? { mode: "tab" } : {}),
+      ...(normalizeCondition(w.cond) ? { cond: normalizeCondition(w.cond) } : {}),
+    })),
   };
   const blob = new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" });
   const a = document.createElement("a");
@@ -224,6 +322,8 @@ function readImport(text) {
       selector,
       interval: clampInterval(it.interval == null ? settings.interval : it.interval),
       paused: !!it.paused,
+      mode: it.mode === "tab" ? "tab" : "",
+      cond: normalizeCondition(it.cond),
     });
   }
   return { watches: good.slice(0, LIMITS.watches), dropped: items.length - good.length };
@@ -247,10 +347,12 @@ $("importFile").addEventListener("change", async () => {
   }
   importing = read.watches;
   const sites = [...new Set(importing.map((w) => hostOf(w.url)))];
+  const inTabs = importing.filter((w) => w.mode === "tab").length;
   const shown = sites.slice(0, 6).join(", ") + (sites.length > 6 ? ` and ${sites.length - 6} more` : "");
   $("importText").textContent =
     `${importing.length} watch${importing.length === 1 ? "" : "es"} on ${sites.length} site${sites.length === 1 ? "" : "s"}: ${shown}.`
     + (read.dropped ? ` ${read.dropped} entr${read.dropped === 1 ? "y" : "ies"} in the file can't be used and will be left out.` : "")
+    + (inTabs ? ` ${inTabs === 1 ? "One of them is" : inTabs + " of them are"} checked in a tab, which opens the page with your sign-in for that site.` : "")
     + " Firefox will ask to let Heron read these sites.";
   $("importPreview").hidden = false;
 });

@@ -12,7 +12,14 @@ Routes:
                    changes on every request. ?csp=1 adds a strict Content-Security-Policy
   /shop/list       deals without ids (STATE.deals); STATE.deals = None removes the list
   /spa             the server sends an empty shell; a script draws the content
-  /spa2            #count exists in the HTML but is filled in by a script
+  /spa2            #count exists in the HTML but is filled in by a script (STATE.berths)
+  /late            #late is filled in a second and a half after the page has loaded (STATE.late)
+  /ticker          #tick changes several times a second and never stops
+  /styled          text hidden by a style sheet, a closed <details>, display: contents, and two
+                   web components (open and closed shadow root; STATE.tide)
+  /private         with the cookie from /setcookie: "Berth ..." (STATE.berth); without: 302 to /login
+  /away            302 to /news on misc.heron.test, another site
+  /file.zip        a download (Content-Disposition: attachment)
   /half            a little server text, most of the page drawn by a script
   /table           a table with three rows
   /flaky           200 with STATE.flaky_text, or STATE.flaky_status when that is not 200
@@ -69,6 +76,10 @@ class State:
         self.big_lines = 4000
         self.big_mark = "first"
         self.notes = "line one\nline two"
+        self.berths = "17 of 30"
+        self.late = "Gate opens at 9"
+        self.tide = "14:05"
+        self.berth = "B12"
 
     def requests(self, path=None, host=None, checks=None):
         """Logged requests, optionally only for a path / host / only Heron's own checks."""
@@ -145,12 +156,53 @@ SPA = page(
     "<style>body { font: 16px sans-serif; margin: 40px; }</style>",
 )
 
-SPA2 = page(
-    "Harbour Counter",
-    """<h1>Harbour Counter</h1><p>Berths taken: <span id="count"></span></p>
-<script>document.getElementById("count").textContent = "17 of 30";</script>""",
-    "<style>body { font: 16px sans-serif; margin: 40px; }</style>",
+
+
+def spa2_page(s):
+    return page(
+        "Harbour Counter",
+        f"""<h1>Harbour Counter</h1><p>Berths taken: <span id="count"></span></p>
+<script>document.getElementById("count").textContent = "{s.berths}";</script>""",
+        "<style>body { font: 16px sans-serif; margin: 40px; }</style>",
+    )
+
+
+def late_page(s):
+    return page(
+        "Harbour Gate",
+        f"""<h1>Harbour Gate</h1><p id="late"></p>
+<script>setTimeout(() => {{ document.getElementById("late").textContent = "{s.late}"; }}, 1500);</script>""",
+    )
+
+
+TICKER = page(
+    "Harbour Ticker",
+    """<h1>Harbour Ticker</h1><p id="tick">tick 0</p>
+<script>let n = 0; setInterval(() => { document.getElementById("tick").textContent = "tick " + (++n); }, 250);</script>""",
 )
+
+
+def styled_page(s):
+    return page(
+        "Harbour Notices",
+        f"""<h1>Harbour Notices</h1>
+<p id="shown">Quay 3 is open</p>
+<p class="gone">Quay 4 is closed for repairs</p>
+<p class="ghost">Quay 5 is reserved</p>
+<div class="wrap"><p>Quay 6 has a new crane</p></div>
+<details><summary>More notices</summary><p>Quay 7 opens in spring</p></details>
+<harbour-card><span>Pilots on call: two</span></harbour-card>
+<harbour-vault></harbour-vault>
+<script>
+  customElements.define("harbour-card", class extends HTMLElement {{
+    connectedCallback() {{ this.attachShadow({{ mode: "open" }}).innerHTML = "<p>High tide at {s.tide}</p><p><slot></slot></p>"; }}
+  }});
+  customElements.define("harbour-vault", class extends HTMLElement {{
+    connectedCallback() {{ this.attachShadow({{ mode: "closed" }}).innerHTML = "<p>Harbour master on duty: Ada</p>"; }}
+  }});
+</script>""",
+        "<style>.gone { display: none } .ghost { visibility: hidden } .wrap { display: contents }</style>",
+    )
 
 HALF = page(
     "Harbour Dashboard",
@@ -223,7 +275,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif p == "/spa":
             self.send(200, SPA)
         elif p == "/spa2":
-            self.send(200, SPA2)
+            self.send(200, spa2_page(s))
+        elif p == "/late":
+            self.send(200, late_page(s))
+        elif p == "/ticker":
+            self.send(200, TICKER)
+        elif p == "/styled":
+            self.send(200, styled_page(s))
+        elif p == "/private":
+            if "sid=secret" in (self.headers.get("Cookie") or ""):
+                self.send(200, page("Your berth", f"<h1>Your berth</h1><p id='berth'>Berth {s.berth}, paid until Friday</p>"
+                                                  "<p>Signed in as the harbour master.</p>"))
+            else:
+                self.send(302, "", {"Location": "/login?next=/private"})
+        elif p == "/away":
+            port = (self.headers.get("Host") or "").partition(":")[2]
+            self.send(302, "", {"Location": f"http://misc.heron.test:{port}/news"})
+        elif p == "/file.zip":
+            self.send(200, b"PK" + bytes(64), {"Content-Disposition": 'attachment; filename="file.zip"'}, ctype="application/zip")
         elif p == "/half":
             self.send(200, HALF)
         elif p == "/table":

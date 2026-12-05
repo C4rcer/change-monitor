@@ -16,6 +16,12 @@ export const LIMITS = {
   urlChars: 2000,
   selectorChars: 1000,
   pendingMs: 10 * 60 * 1000, // how long an unfinished "watch one part" stays open
+  // A check "in a tab": the page is opened in a background tab, read and closed again.
+  tabLoadMs: 25000, // how long the page may take to load
+  tabSettleMs: 8000, // after loading: how long a reading that differs from the saved text is given to settle
+  tabQuietMs: 2000, // the saved text, or a first reading, counts once the page has shown it for this long without changing it
+  tabPollMs: 350, // pause between two looks at the tab
+  tabBlockedMs: 2000, // a finished tab that can not be read is given up after this
 };
 
 /** Offered in the interval menus, in minutes. */
@@ -33,7 +39,11 @@ export const KEYS = {
   lastAdd: "lastAdd",
   stats: "stats",
   snap: (id) => "snap:" + id,
+  checkTab: "checkTab", // in storage.session: the tab a check has open right now
 };
+
+/** How a watch is checked: "" in the background (the HTML the server sends), "tab" in a real tab. */
+export const MODES = ["", "tab"];
 
 /** Problems a check can run into. `sticky` ones will not fix themselves. */
 export const ERRORS = {
@@ -49,7 +59,13 @@ export const ERRORS = {
   timeout: { sticky: false, short: "Timed out", text: "The site took too long to answer." },
   toobig: { sticky: true, short: "Too large", text: "The page is larger than 5 MB, so Heron does not read it." },
   type: { sticky: true, short: "Not text", text: "This address is not a text page (it may be an image, a PDF or a download)." },
+  // Only from checks in a tab:
+  signin: { sticky: true, short: "Needs sign-in", text: "The page sent Heron's tab to a sign-in page. Sign in to the site in this Firefox, then check again." },
+  offsite: { sticky: true, short: "Can't read", text: "The tab did not end up on a page Heron may read: the address forwards to another site, or it is a download. Open the page to see where it leads, and edit the watch if the address changed." },
 };
+
+/** Problems that checking in a tab can get around, and warnings that it answers. */
+export const TAB_HELPS = { errors: ["login", "blocked"], warnings: ["partial", "thin", "differs"] };
 
 /** Things worth telling the user about a watch that still works. */
 export const WARNINGS = {

@@ -17,6 +17,9 @@ ul.card:empty { display: none; }
 .form .grid { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: baseline; }
 .form .grid input[type="text"], .form .grid input[type="url"] { width: 100%; }
 .form .grid .fine { margin-top: 4px; }
+.form .grid select { max-width: 100%; }
+.cond { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.cond input[type="text"] { flex: 1 1 160px; width: auto; }
 .form-foot { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
 .form-foot.end { justify-content: flex-end; }
 .line { display: flex; align-items: center; gap: 8px; }

@@ -1,7 +1,8 @@
 // The list of watches, drawn the same way in the popup and on the dashboard.
 // Pages only read storage; every change goes to the background as a message.
-import { ERRORS, WARNINGS } from "./config.js";
+import { ERRORS, WARNINGS, TAB_HELPS } from "./config.js";
 import { ago, prettyUrl, intervalLabel, originPattern, send } from "./util.js";
+import { normalizeCondition, conditionLabel } from "./condition.js";
 
 const SVG = "http://www.w3.org/2000/svg";
 const ICONS = {
@@ -66,7 +67,8 @@ export function statusOf(w, now = Date.now()) {
   if (!w.lastCheck) return { kind: "new", chip: "Starting", text: "the first check is on its way" };
   return {
     kind: "ok",
-    chip: "No change",
+    // Changes that did not meet the watch's condition were saved all the same: "No change" would not be true.
+    chip: w.held > 0 && normalizeCondition(w.cond) ? "Waiting" : "No change",
     text: "checked " + ago(w.lastCheck, now) + (w.lastChange ? " · last change " + ago(w.lastChange, now) : ""),
   };
 }
@@ -78,6 +80,15 @@ function actionButton(act, title, iconName) {
   b.title = title;
   b.setAttribute("aria-label", title);
   b.append(icon(iconName));
+  return b;
+}
+
+/** Offered where a check in the background can not see what the user sees. */
+function tabButton() {
+  const b = el("button", "link", "Check in a tab instead");
+  b.type = "button";
+  b.dataset.act = "tabmode";
+  b.title = "At every check Heron then opens the page in a background tab for a moment, signed in the way you are, and reads what you would see";
   return b;
 }
 
@@ -94,12 +105,25 @@ function watchRow(w, now, state) {
   name.href = changesUrl(w.id);
   name.dataset.act = "view";
   name.title = "See what changed";
-  const meta = el("div", "w-meta", [prettyUrl(w.url), w.selector ? "one part" : "whole page", "every " + intervalLabel(w.interval)].join(" · "));
-  meta.title = w.url + (w.selector ? "\n" + w.selector : "");
+  const inTab = w.mode === "tab";
+  const meta = el("div", "w-meta", [prettyUrl(w.url), w.selector ? "one part" : "whole page", "every " + intervalLabel(w.interval), inTab ? "in a tab" : ""].filter(Boolean).join(" · "));
+  meta.title = w.url + (w.selector ? "\n" + w.selector : "") + (inTab ? "\nChecked by opening the page in a background tab" : "");
+  if (inTab) li.dataset.mode = "tab";
   const status = el("div", "w-status");
   status.append(el("span", "chip " + st.kind, st.chip), document.createTextNode(st.text));
   if (st.sample) status.append(document.createElement("br"), el("span", "w-sample", st.sample));
-  main.append(name, meta, status);
+  main.append(name, meta);
+  const cond = normalizeCondition(w.cond);
+  if (cond) {
+    const held = w.held > 0 ? ` · ${w.held} change${w.held === 1 ? "" : "s"} held back` : "";
+    const line = el("div", "w-cond", "Only when it " + conditionLabel(cond) + held);
+    line.dataset.role = "cond";
+    line.title = "Every change is saved. You are told only about the ones after which the watched text meets this.";
+    main.append(line);
+  }
+  main.append(status);
+  const error = w.error ? w.error.code : "";
+  const canTab = !inTab && (error ? TAB_HELPS.errors.includes(error) : !!w.warn && TAB_HELPS.warnings.includes(w.warn.code));
 
   if (w.error && !(w.paused && !w.unread)) {
     const info = ERRORS[w.error.code] || { text: "The last check did not work." };
@@ -112,11 +136,13 @@ function watchRow(w, now, state) {
       give.dataset.act = "access";
       note.append(give);
     }
+    if (canTab) note.append(tabButton());
     main.append(note);
   } else if (w.warn || w.truncated) {
     const found = w.warn && w.warn.code === "partial" && w.warn.pct != null ? ` It found about ${w.warn.pct}% of the words you see.` : "";
     const note = el("div", "note", w.warn ? WARNINGS[w.warn.code] + found : WARNINGS.truncated);
     note.dataset.role = "warn";
+    if (canTab) note.append(tabButton());
     main.append(note);
   }
 
@@ -212,6 +238,14 @@ export function createList(container, { openTab, edit }) {
       // Asked inside the click, so Firefox shows its permission prompt for this one site.
       const granted = await browser.permissions.request({ origins: [originPattern(w.url)] }).catch(() => false);
       if (granted) await check(w.id);
+    } else if (act === "tabmode") {
+      // The saved versions were read from the server's HTML: the watch starts over with what the tab shows.
+      if (state.busy.has(w.id)) return;
+      state.busy.add(w.id);
+      render();
+      await send("watch:update", { id: w.id, patch: { mode: "tab" } });
+      state.busy.delete(w.id);
+      render();
     }
   });
   return { render };

@@ -39,6 +39,19 @@
             <input id="addSelector" type="text" placeholder="Optional CSS selector, for example #price" autocomplete="off" spellcheck="false" maxlength="1000">
             <p class="fine">Easier: open the page, click the Heron button in the toolbar and choose &ldquo;Watch one part&rdquo;.</p>
           </div>
+          <label for="addMode">How to check</label>
+          <div>
+            <select id="addMode">
+              <option value="">In the background, without opening the page</option>
+              <option value="tab">In a tab, the way you see the page</option>
+            </select>
+            <p class="fine">In a tab: at every check Heron opens the page in a background tab for a few seconds, reads it and closes it again. For pages that are drawn by JavaScript or that need your sign-in.</p>
+          </div>
+          <label for="addCond">Tell me</label>
+          <div>
+            <div class="cond"><select id="addCond"></select><input id="addCondValue" type="text" maxlength="200" autocomplete="off" spellcheck="false" aria-label="Value for the condition" hidden></div>
+            <p id="addCondNote" class="fine" hidden></p>
+          </div>
         </div>
         <div class="form-foot">
           <button id="addGo" class="btn primary" type="submit">Add watch</button>
@@ -74,7 +87,7 @@
           </div>
         </div>
         <p id="backupMsg" class="note" role="status" hidden></p>
-        <p class="fine">The file holds each watch's name, address, part and interval. Saved page text is not exported.</p>
+        <p class="fine">The file holds each watch's name, address, part, interval, how it is checked and its condition. Saved page text is not exported.</p>
       </div>
     </section>
 
@@ -82,8 +95,10 @@
       <h2 id="hLimits">What Heron can and can't see</h2>
       <div class="card">
         <ul class="plain">
-          <li><b>It reads the HTML the server sends.</b> Checks run in the background without opening the page, so nothing a page draws later with JavaScript is seen. If you pick such a part, Heron tells you right away instead of watching nothing.</li>
-          <li><b>It checks without your cookies.</b> Heron sees what a signed-out visitor sees, so pages behind a sign-in can't be watched. That is on purpose: a background check that used your sign-in could act on your account, and private pages would end up in the saved versions.</li>
+          <li><b>It reads the HTML the server sends.</b> Checks run in the background without opening the page, so nothing a page draws later with JavaScript is seen. If you pick such a part, Heron tells you right away and offers to check it in a tab instead.</li>
+          <li><b>It checks without your cookies.</b> Heron sees what a signed-out visitor sees. That is on purpose: a background check that used your sign-in could act on your account, and private pages would end up in the saved versions.</li>
+          <li><b>Checking in a tab is the exception, and your choice for each watch.</b> Heron then opens the page in a background tab for a few seconds at every check, lets it draw itself, reads the text you would see and closes the tab. Firefox loads that tab like any other, with your sign-in for the site: the site sees a visit, Firefox's history lists it, and what Heron saves in this browser can include what only you get to see there. The tab is muted and opens in a window you are not looking at when there is one.</li>
+          <li><b>A condition does not hide anything.</b> A watch that tells you only when its text contains a word, or when its number is below a value, still saves every change. Changes that do not meet the condition just do not count on the toolbar button and send no notification.</li>
           <li><b>It compares text.</b> A change in pictures, layout or styling alone is not reported.</li>
           <li><b>It runs while Firefox is open.</b> Checks that were due while Firefox was closed are done when it starts again.</li>
           <li><b>It is gentle on sites.</b> The shortest interval is 5 minutes, and watches on the same site are checked one after another. Some sites still refuse automatic requests; those watches show &ldquo;Blocked&rdquo;.</li>
@@ -128,6 +143,19 @@
         <div>
           <input id="editSelector" type="text" placeholder="CSS selector; empty watches the whole page" autocomplete="off" spellcheck="false" maxlength="1000">
           <p class="fine">Changing the address or the part starts over: the saved versions of this watch are cleared.</p>
+        </div>
+        <label for="editMode">How to check</label>
+        <div>
+          <select id="editMode">
+              <option value="">In the background, without opening the page</option>
+              <option value="tab">In a tab, the way you see the page</option>
+          </select>
+          <p class="fine">In a tab: at every check Heron opens the page in a background tab for a few seconds, signed in the way you are, reads it and closes it again. Changing this starts over too.</p>
+        </div>
+        <label for="editCond">Tell me</label>
+        <div>
+          <div class="cond"><select id="editCond"></select><input id="editCondValue" type="text" maxlength="200" autocomplete="off" spellcheck="false" aria-label="Value for the condition" hidden></div>
+          <p id="editCondNote" class="fine" hidden></p>
         </div>
       </div>
       <p id="editMsg" class="note warn" role="status" hidden></p>

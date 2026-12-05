@@ -11,17 +11,21 @@
 //   3. show changes on the toolbar button and, if switched on, as a notification,
 //   4. be the only writer of the watch list, so two pages can not overwrite each other.
 //
-// Every check is a plain GET without cookies, straight from this browser to the
-// watched site. Nothing is sent anywhere else.
+// A check is a plain GET without cookies, straight from this browser to the
+// watched site. A watch the user switched to "check in a tab" is read from a
+// background tab instead, which Firefox loads like any page (scripts run, and
+// the site gets the user's cookies). Nothing is sent anywhere else.
 
-import { LIMITS, DEFAULT_SETTINGS, KEYS, ERRORS, WARNINGS } from "./shared/config.js";
+import { LIMITS, DEFAULT_SETTINGS, KEYS, ERRORS, WARNINGS, TAB_HELPS } from "./shared/config.js";
 import { parseUrl, isWatchable, hostOf, originPattern, prettyUrl, clampInterval, intervalLabel, clip, uid } from "./shared/util.js";
 import { squash, plainText, capText, kindOf, decodeBody, parseHtml, watchedText, coverage, similarity } from "./shared/extract.js";
 import { summarize } from "./shared/diff.js";
+import { normalizeCondition, conditionMet, firstNumber } from "./shared/condition.js";
 
 const TICK = "heron-tick";
 const EXT_ORIGIN = browser.runtime.getURL("");
 const store = browser.storage.local;
+const CHECK_ACCEPT = "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5";
 const LOGIN = /(^|[./_-])(login|log-in|logon|signin|sign-in|sign_in|signon|auth|authorize|authenticate|oauth2?|sso|saml)([./_?-]|$)/i;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -103,6 +107,7 @@ async function updateBadge(list) {
 }
 
 let running = null; // the check run in progress, if any
+const busy = new Map(); // watch id -> the check of that watch that is under way
 
 async function schedule(list) {
   if (running) return; // the run sets the alarm itself when it is done
@@ -111,8 +116,11 @@ async function schedule(list) {
     await browser.alarms.clear(TICK);
     return;
   }
-  const next = Math.min(...active.map((w) => w.nextCheck || 0));
-  await browser.alarms.create(TICK, { when: Math.max(Date.now() + 1000, next) });
+  // A watch that is being checked right now gets its next time from that check. Until then it only
+  // needs a far heartbeat, in case Firefox stops this page before the check is done.
+  const now = Date.now();
+  const next = Math.min(...active.map((w) => (busy.has(w.id) ? Math.max(w.nextCheck || 0, now + 30000) : w.nextCheck || 0)));
+  await browser.alarms.create(TICK, { when: Math.max(now + 1000, next) });
 }
 
 async function afterChange(list) {
@@ -192,7 +200,7 @@ async function loadPage(url) {
       cache: "no-store",
       referrerPolicy: "no-referrer",
       signal: ctrl.signal,
-      headers: { Accept: "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5" },
+      headers: { Accept: CHECK_ACCEPT },
     });
     if (res.status >= 400 || res.status === 0) {
       if (res.body) res.body.cancel().catch(() => {});
@@ -235,6 +243,215 @@ function readWatched(page, selector) {
   return { ok: true, text: capped.text, truncated: capped.truncated };
 }
 
+// ------------------------------------------------------------ check in a tab
+
+let tabLane = Promise.resolve();
+/** One check tab at a time. */
+function oneTab(fn) {
+  const run = tabLane.then(fn, fn);
+  tabLane = run.then(() => {}, () => {});
+  return run;
+}
+
+/**
+ * Runs inside the tab, after shared/text.js: what the page shows right now.
+ * Firefox injects it as source text, so it can use nothing else from this file.
+ */
+function readLivePage(selector, max) {
+  const nav = performance.getEntriesByType("navigation")[0];
+  const out = {
+    url: location.href,
+    status: (nav && nav.responseStatus) || 0,
+    type: document.contentType || "",
+    ready: document.readyState,
+    fetched: performance.getEntriesByType("resource").length, // grows while the page is still fetching things
+  };
+  let root = document.body || document.documentElement;
+  if (selector) {
+    try {
+      root = document.querySelector(selector);
+    } catch {
+      return { ...out, code: "selector" };
+    }
+    if (!root) return { ...out, code: "missing" };
+  }
+  const text = globalThis.HeronText.textOf(root, true);
+  return { ...out, text: text.slice(0, max), long: text.length > max };
+}
+
+/** One look at a tab: the reading, or null while Firefox does not let Heron into it. */
+async function readTab(tabId, selector) {
+  try {
+    await browser.scripting.executeScript({ target: { tabId }, files: ["shared/text.js"], injectImmediately: true });
+    const [r] = await browser.scripting.executeScript({
+      target: { tabId },
+      func: readLivePage,
+      args: [selector || "", LIMITS.snapshotChars * 2],
+      injectImmediately: true,
+    });
+    return r && r.result && typeof r.result === "object" ? r.result : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A reading as the outcome of a check: { ok: true, text, truncated } or { ok: false, code, detail }. */
+function fromReading(r, url) {
+  if (r.status >= 400) return { ok: false, code: statusCode(r.status), detail: "HTTP " + r.status };
+  if (looksLikeLogin(url, r.url)) return { ok: false, code: "signin", detail: prettyUrl(r.url) };
+  if (kindOf(r.type) === "other") return { ok: false, code: "type", detail: r.type };
+  if (r.code) return { ok: false, code: r.code };
+  const capped = capText(r.text, LIMITS.snapshotChars);
+  return { ok: true, text: capped.text, truncated: capped.truncated || !!r.long };
+}
+
+/**
+ * Is this address a page at all? Asked once, without cookies, before a tab is
+ * opened for a watch the first time: an address that is a download would be
+ * downloaded again at every check.
+ */
+async function isPage(url) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LIMITS.fetchTimeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      redirect: "follow",
+      credentials: "omit",
+      cache: "no-store",
+      referrerPolicy: "no-referrer",
+      signal: ctrl.signal,
+      headers: { Accept: CHECK_ACCEPT },
+    });
+    const type = res.headers.get("content-type") || "";
+    const download = /^\s*attachment/i.test(res.headers.get("content-disposition") || "");
+    if (res.body) res.body.cancel().catch(() => {});
+    if (res.ok && (download || kindOf(type) === "other")) return { ok: false, code: "type", detail: type.split(";")[0] };
+    return { ok: true };
+  } catch {
+    return { ok: true }; // could not tell from here; the tab will
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** A normal window for the check tab: one the user is not looking at, if there is one. */
+async function windowForTab() {
+  let all = [];
+  try {
+    all = await browser.windows.getAll({ windowTypes: ["normal"] });
+  } catch {
+    return null;
+  }
+  all = all.filter((w) => !w.incognito);
+  return all.find((w) => w.state === "minimized") || all.find((w) => !w.focused) || all[0] || null;
+}
+
+/** Wait for a check tab to load and for its text to settle. */
+async function watchTab(tabId, url, selector, known) {
+  const start = Date.now();
+  let blockedSince = 0; // since when the tab has finished loading and still can not be read
+  let loadedAt = 0;
+  let lastKey = null;
+  let sameSince = 0;
+  for (;;) {
+    await sleep(LIMITS.tabPollMs);
+    let info;
+    try {
+      info = await browser.tabs.get(tabId);
+    } catch {
+      return { ok: false, code: "postponed" }; // the user closed it
+    }
+    const now = Date.now();
+    const r = await readTab(tabId, selector);
+    if (!r) {
+      // Not readable: still on its way, on another site, a download, or one of Firefox's own error pages.
+      if (info.status === "complete") {
+        blockedSince = blockedSince || now;
+        if (now - blockedSince >= LIMITS.tabBlockedMs) {
+          return info.url && originPattern(info.url) === originPattern(url) ? { ok: false, code: "network" } : { ok: false, code: "offsite" };
+        }
+      } else {
+        blockedSince = 0;
+      }
+      if (now - start > LIMITS.tabLoadMs) return { ok: false, code: "timeout" };
+      lastKey = null;
+      continue;
+    }
+    blockedSince = 0;
+    if (r.ready !== "complete" && now - start <= LIMITS.tabLoadMs) continue; // still loading
+    loadedAt = loadedAt || now;
+    const res = fromReading(r, url);
+    if (!res.ok && res.code !== "missing") return res; // an error page, a sign-in page: waiting changes nothing
+    const first = known == null;
+    const asSaved = res.ok && !first && res.text === known;
+    // What has to hold still: the text, and for a first reading also the number of things the page has fetched.
+    const key = (res.ok ? "=" + res.text : "!" + res.code) + (first ? "#" + r.fetched : "");
+    if (key !== lastKey) {
+      lastKey = key;
+      sameSince = now;
+    }
+    if (now - loadedAt >= LIMITS.tabSettleMs) return res;
+    // The saved text, or a first reading (nothing to compare it with), is taken once the page has shown it
+    // for a moment without changing it. Not at once: a page may show what it showed last time and fetch the
+    // news a moment later, and that must not pass as "no change".
+    if (now - sameSince >= LIMITS.tabQuietMs && (asSaved || (first && res.ok && res.text))) return res;
+    // Any other reading differs from what is saved and gets the whole time to settle. A page often shows a
+    // frame first and fills it in later, and a part can be missing or say "Loading" until then: that must
+    // not be taken for a change.
+  }
+}
+
+/**
+ * Read a page the way the user sees it: open it in a background tab, wait until
+ * it has drawn itself, read the text and close the tab again. `known` is the
+ * saved text, if there is one: a tab that keeps showing exactly that for a
+ * moment is done; a tab that shows something else is given time to settle.
+ * Returns { ok: true, text, truncated } or { ok: false, code, detail }.
+ */
+async function renderPage(url, selector, known) {
+  let allowed = false;
+  try {
+    allowed = await browser.permissions.contains({ origins: [originPattern(url)] });
+  } catch {
+    allowed = false;
+  }
+  if (!allowed) return { ok: false, code: "permission" };
+  if (known == null) {
+    const page = await isPage(url);
+    if (!page.ok) return page;
+  }
+  return oneTab(async () => {
+    const win = await windowForTab();
+    if (!win) return { ok: false, code: "postponed" }; // no window to open a tab in: later
+    let tab;
+    try {
+      tab = await browser.tabs.create({ url, active: false, muted: true, windowId: win.id });
+    } catch (e) {
+      return { ok: false, code: "network", detail: String((e && e.message) || e) };
+    }
+    await browser.storage.session.set({ [KEYS.checkTab]: tab.id }).catch(() => {});
+    try {
+      return await watchTab(tab.id, url, selector, known);
+    } finally {
+      await browser.tabs.remove(tab.id).catch(() => {});
+      await browser.storage.session.remove(KEYS.checkTab).catch(() => {});
+    }
+  });
+}
+
+/** A check tab left open by a background page that Firefox stopped halfway is closed when the page starts again. */
+async function closeLeftoverTab() {
+  try {
+    const got = await browser.storage.session.get(KEYS.checkTab);
+    if (!Number.isInteger(got[KEYS.checkTab])) return;
+    await browser.storage.session.remove(KEYS.checkTab);
+    await browser.tabs.remove(got[KEYS.checkTab]);
+  } catch {
+    // Already closed.
+  }
+}
+
 // ------------------------------------------------------------------- checking
 
 function trimHistory(snap) {
@@ -260,27 +477,62 @@ function warningFor(text, seen, selector, scripts) {
 
 /**
  * Check one watch now. `page` is an already loaded copy (used right after the
- * user picked a part), `seen` the text the user had on screen when adding.
- * Resolves to { id, name, url, changed, baseline, error, sample } or null when
- * the watch is gone or was edited meanwhile.
+ * user picked a part: the fetched page, or for a watch that is checked in a
+ * tab the reading of the user's own tab), `seen` the text the user had on
+ * screen when adding.
+ * Resolves to { id, name, url, changed, quiet, baseline, postponed, error, sample, now }
+ * or null when the watch is gone or was edited meanwhile. `changed` is a change
+ * the user is told about; `quiet` one that was saved but did not meet the
+ * watch's condition. With `join: false` (a scheduled run) the answer is null
+ * when the watch is being checked already.
  */
-async function checkWatch(id, { page = null, seen = null } = {}) {
+function checkWatch(id, opts = {}) {
+  const under = busy.get(id);
+  if (under) {
+    // This watch is being checked right now, and one check at a time is enough: a check in a tab takes
+    // seconds, and a second tab for the same page would only be in the way. A scheduled run leaves the
+    // watch to the check that is under way. Anyone else waits for that check and takes its answer; if
+    // the watch was edited meanwhile that check counts for nothing, and a new one is made.
+    if (opts.join === false) return Promise.resolve(null);
+    const again = () => checkWatch(id, opts);
+    return under.then((r) => r || again(), again);
+  }
+  const run = checkOnce(id, opts).finally(() => {
+    if (busy.get(id) === run) busy.delete(id);
+  });
+  busy.set(id, run);
+  return run;
+}
+
+async function checkOnce(id, { page = null, seen = null } = {}) {
   const before = (await getWatches()).find((w) => w.id === id);
   if (!before) return null;
-  const loaded = page || (await loadPage(before.url));
-  const res = readWatched(loaded, before.selector);
-  const scripts = loaded.ok && loaded.kind === "html" ? loaded.doc.scripts.length : 0;
+  const inTab = before.mode === "tab";
+  let res;
+  let scripts = 0;
+  if (inTab && page) {
+    res = page;
+  } else if (inTab) {
+    const saved = (await getSnap(id)).versions;
+    res = await renderPage(before.url, before.selector, saved.length ? saved[saved.length - 1].text : null);
+  } else {
+    const loaded = page || (await loadPage(before.url));
+    res = readWatched(loaded, before.selector);
+    scripts = loaded.ok && loaded.kind === "html" ? loaded.doc.scripts.length : 0;
+  }
   return locked(async () => {
     const list = await getWatches();
     const w = list.find((x) => x.id === id);
-    if (!w || w.url !== before.url || w.selector !== before.selector) return null;
+    if (!w || w.url !== before.url || w.selector !== before.selector || (w.mode || "") !== (before.mode || "")) return null;
     const now = Date.now();
     const every = clampInterval(w.interval) * 60000;
-    const out = { id, name: w.name, url: w.url, changed: false, baseline: false, error: null, sample: "" };
+    const out = { id, name: w.name, url: w.url, changed: false, quiet: false, baseline: false, postponed: false, error: null, sample: "", now: "" };
     if (!res.ok) {
       const offline = navigator.onLine === false && (res.code === "network" || res.code === "timeout");
-      if (offline) {
+      if (offline || res.code === "postponed") {
+        // Nothing wrong with the watch: no connection, or no tab could be opened or kept open for it.
         w.nextCheck = now + Math.min(every, LIMITS.retryMinutes * 60000);
+        out.postponed = res.code === "postponed";
       } else {
         const prev = w.error;
         const same = prev && prev.code === res.code;
@@ -301,7 +553,7 @@ async function checkWatch(id, { page = null, seen = null } = {}) {
       w.truncated = !!res.truncated;
       if (!latest) {
         snap.versions.push({ at: now, text: res.text });
-        w.warn = warningFor(res.text, seen, w.selector, scripts);
+        w.warn = inTab ? null : warningFor(res.text, seen, w.selector, scripts);
         out.baseline = true;
         out.sample = clip(res.text, 140);
         await store.set({ [key]: snap });
@@ -310,15 +562,23 @@ async function checkWatch(id, { page = null, seen = null } = {}) {
         snap.versions.push({ at: now, text: res.text });
         trimHistory(snap);
         w.lastChange = now;
-        w.unread = (w.unread || 0) + 1;
         w.changes = (w.changes || 0) + 1;
         w.delta = { added: sum.added, removed: sum.removed, sample: sum.sample };
-        out.changed = true;
-        out.sample = sum.sample;
         await store.set({ [key]: snap });
-        const got = await store.get(KEYS.stats);
-        const stats = got[KEYS.stats] || {};
-        await store.set({ [KEYS.stats]: { ...stats, changes: (stats.changes || 0) + 1 } });
+        const cond = normalizeCondition(w.cond);
+        if (conditionMet(cond, res.text)) {
+          w.unread = (w.unread || 0) + 1;
+          out.changed = true;
+          out.sample = sum.sample;
+          if (cond && (cond.kind === "below" || cond.kind === "above")) out.now = (firstNumber(res.text) || { raw: "" }).raw;
+          const got = await store.get(KEYS.stats);
+          const stats = got[KEYS.stats] || {};
+          await store.set({ [KEYS.stats]: { ...stats, changes: (stats.changes || 0) + 1 } });
+        } else {
+          // Saved like every change, but not the news this watch waits for: no number on the button, no notification.
+          w.held = (w.held || 0) + 1;
+          out.quiet = true;
+        }
       }
     }
     await store.set({ [KEYS.watches]: list });
@@ -345,7 +605,7 @@ async function checkMany(ids) {
       for (let i = 0; i < lane.length; i++) {
         if (i) await sleep(LIMITS.hostGapMs);
         try {
-          const r = await checkWatch(lane[i]);
+          const r = await checkWatch(lane[i], { join: false });
           if (r) results.push(r);
         } catch {
           // One broken watch must not stop the others.
@@ -391,7 +651,8 @@ async function notify(results) {
           type: "basic",
           iconUrl,
           title: "Changed: " + r.name,
-          message: r.sample || prettyUrl(r.url),
+          // The number the condition looked at, unless the changed line shows it anyway.
+          message: (r.now && !(r.sample || "").includes(r.now) ? "Now " + r.now + ". " : "") + (r.sample || prettyUrl(r.url)),
         });
       }
     } else {
@@ -432,10 +693,16 @@ function describe(res, what) {
     return { ok: false, code: res.code || "error", title: "Could not add the watch", text: (ERRORS[res.code] || {}).text || "Something went wrong." };
   }
   const w = res.watch;
-  const out = { ok: true, id: w.id, title: `Heron is watching ${what}`, text: `It checks every ${intervalLabel(w.interval)}, on this device.`, warn: "", sees: "" };
+  const how = w.mode === "tab"
+    ? `Every ${intervalLabel(w.interval)} it opens the page in a background tab for a moment and reads it there.`
+    : `It checks every ${intervalLabel(w.interval)}, on this device.`;
+  const out = { ok: true, id: w.id, title: `Heron is watching ${what}`, text: how, warn: "", sees: "" };
   if (w.error) {
     out.level = "warn";
-    out.warn = `The first check did not work: ${(ERRORS[w.error.code] || {}).text || w.error.code} Heron will keep trying.`;
+    out.warn = `The first check did not work: ${(ERRORS[w.error.code] || {}).text || w.error.code} `
+      + (w.mode !== "tab" && TAB_HELPS.errors.includes(w.error.code)
+        ? "To watch it anyway, choose “Check in a tab instead” for this watch in Heron's list."
+        : "Heron will keep trying.");
   } else {
     if (w.selector && res.sample) out.sees = clip(res.sample, 110);
     if (w.warn) {
@@ -451,7 +718,7 @@ function describe(res, what) {
 
 /**
  * Create a watch and save its first version.
- * `spec` is { url, name, selector, interval, paused }.
+ * `spec` is { url, name, selector, interval, paused, mode, cond }.
  */
 async function addWatch(spec, { page = null, seen = null, check = true } = {}) {
   const url = String(spec.url || "").trim();
@@ -466,6 +733,9 @@ async function addWatch(spec, { page = null, seen = null, check = true } = {}) {
     selector,
     interval: clampInterval(spec.interval == null ? settings.interval : spec.interval),
     paused: !!spec.paused,
+    mode: spec.mode === "tab" ? "tab" : "", // "tab": checked in a real tab
+    cond: normalizeCondition(spec.cond), // only changes that meet it are news
+    held: 0, // changes since the user last looked that did not meet it
     createdAt: now,
     lastCheck: 0,
     lastChange: 0,
@@ -618,12 +888,22 @@ async function pickingFor(sender) {
 async function pickChosen(msg, sender) {
   const p = await pickingFor(sender);
   if (!p) return { ok: false, code: "stale", title: "Picking timed out", text: "Open Heron from the toolbar and start again." };
-  const page = await loadPage(p.url);
-  if (!page.ok) return describe(page);
-  const seen = squash(msg.text);
   const candidates = (Array.isArray(msg.candidates) ? msg.candidates : [])
     .filter((s) => typeof s === "string" && s && s.length <= LIMITS.selectorChars)
     .slice(0, 6);
+  if (msg.mode === "tab") return pickInTab(p, candidates, sender);
+  const page = await loadPage(p.url);
+  if (!page.ok) {
+    if (!TAB_HELPS.errors.includes(page.code)) return describe(page);
+    return {
+      ok: false,
+      code: page.code,
+      offerTab: true,
+      title: "Heron can't read this page in the background",
+      text: (ERRORS[page.code] || {}).text + " It can still watch this part by opening the page in a background tab at every check, signed in the way you are.",
+    };
+  }
+  const seen = squash(msg.text);
   let best = null;
   if (page.kind === "html") {
     for (const selector of candidates) {
@@ -638,11 +918,27 @@ async function pickChosen(msg, sender) {
     return {
       ok: false,
       code: "jsdrawn",
-      title: "Heron can't see this part",
-      text: "It is not in the HTML the server sends: the page draws it later with JavaScript. Heron checks in the background without opening the page, so it would never see it change.",
+      offerTab: true,
+      title: "Heron can't see this part in the background",
+      text: "It is not in the HTML the server sends: the page draws it later with JavaScript. Heron can still watch it by opening the page in a background tab at every check.",
     };
   }
   const res = await addWatch({ url: p.url, name: p.title, selector: best.selector, interval: p.interval }, { page, seen: msg.text });
+  if (res.ok || res.code === "exists") await store.remove(KEYS.pending);
+  return describe(res, "this part");
+}
+
+/**
+ * "Watch it in a tab": the part is read from the user's own tab right now, and
+ * from a background tab at every check after that.
+ */
+async function pickInTab(p, candidates, sender) {
+  const selector = candidates[0];
+  if (!selector) return { ok: false, code: "selector", title: "Heron can't point at this part", text: "Pick a larger part around it, or watch the whole page." };
+  const r = await readTab(sender.tab.id, selector);
+  const page = r ? fromReading(r, p.url) : { ok: false, code: "missing" };
+  if (!page.ok) return describe(page);
+  const res = await addWatch({ url: p.url, name: p.title, selector, interval: p.interval, mode: "tab" }, { page });
   if (res.ok || res.code === "exists") await store.remove(KEYS.pending);
   return describe(res, "this part");
 }
@@ -672,12 +968,17 @@ async function updateWatch(id, patch) {
       next.url = url;
     }
     if (patch.selector != null) next.selector = String(patch.selector).trim().slice(0, LIMITS.selectorChars);
+    if (patch.mode != null) next.mode = patch.mode === "tab" ? "tab" : "";
+    if (patch.cond !== undefined) {
+      next.cond = normalizeCondition(patch.cond);
+      if (JSON.stringify(next.cond) !== JSON.stringify(normalizeCondition(w.cond))) next.held = 0;
+    }
     if (list.some((x) => x.id !== id && x.url === next.url && x.selector === next.selector)) return { ok: false, code: "exists" };
-    reset = next.url !== w.url || next.selector !== w.selector;
+    reset = next.url !== w.url || next.selector !== w.selector || (next.mode || "") !== (w.mode || "");
     if (reset) {
-      // Another address or another part: the old versions no longer compare.
+      // Another address, another part or another way of reading it: the old versions no longer compare.
       oldOrigin = originPattern(w.url);
-      Object.assign(next, { lastCheck: 0, lastChange: 0, unread: 0, error: null, warn: null, delta: null, size: 0, truncated: false, nextCheck: Date.now() });
+      Object.assign(next, { lastCheck: 0, lastChange: 0, unread: 0, held: 0, error: null, warn: null, delta: null, size: 0, truncated: false, nextCheck: Date.now() });
       await store.remove(KEYS.snap(id));
     } else if (next.interval !== w.interval) {
       next.nextCheck = Math.min(w.nextCheck || 0, (w.lastCheck || Date.now()) + next.interval * 60000);
@@ -729,7 +1030,11 @@ function setPaused(id, paused) {
 
 function markSeen(id) {
   return mutate((list) => {
-    for (const w of list) if (id == null || w.id === id) w.unread = 0;
+    for (const w of list) {
+      if (id != null && w.id !== id) continue;
+      w.unread = 0;
+      w.held = 0;
+    }
     return { ok: true };
   });
 }
@@ -815,7 +1120,9 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     case "watch:pause":
       return setPaused(msg.id, msg.paused);
     case "watch:check":
-      return checkWatch(msg.id).then((r) => (r ? { ok: true, changed: r.changed, error: r.error } : { ok: false, code: "gone" }));
+      return checkWatch(msg.id).then((r) => (r
+        ? { ok: true, changed: r.changed, quiet: r.quiet, postponed: r.postponed, error: r.error }
+        : { ok: false, code: "gone" }));
     case "check:all":
       return getWatches()
         .then((list) => checkMany(list.filter((w) => !w.paused).map((w) => w.id)))
@@ -852,3 +1159,4 @@ browser.runtime.onInstalled.addListener(() => sync());
 browser.runtime.onStartup.addListener(() => sync());
 
 wireNotifications();
+closeLeftoverTab();

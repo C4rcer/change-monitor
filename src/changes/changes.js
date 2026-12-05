@@ -4,6 +4,7 @@ import { wireSupportLinks } from "../shared/support.js";
 import { KEYS, ERRORS, WARNINGS } from "../shared/config.js";
 import { ago, dateTime, prettyUrl, intervalLabel, send } from "../shared/util.js";
 import { diffRows } from "../shared/diff.js";
+import { normalizeCondition, conditionMet, conditionLabel } from "../shared/condition.js";
 
 const $ = (id) => document.getElementById(id);
 const id = new URLSearchParams(location.search).get("id") || "";
@@ -123,6 +124,7 @@ function renderVersions() {
     b.setAttribute("aria-current", String(i === selected));
     const when = el("span", "when", dateTime(versions[i].at));
     if (versions.length - i <= fresh) when.append(el("span", "new", "new"));
+    if (!conditionMet(normalizeCondition(watch.cond), versions[i].text)) when.append(el("span", "quiet", "not met"));
     const c = count(diffRows(versions[i - 1].text, versions[i].text));
     b.append(when, el("span", "what", countText(c)));
     li.append(b);
@@ -143,10 +145,15 @@ function renderHead() {
   $("edit").href = "../app/app.html#edit=" + watch.id;
   $("meta").textContent = [
     watch.selector ? "One part of the page" : "Whole page",
-    "checked every " + intervalLabel(watch.interval),
+    "checked every " + intervalLabel(watch.interval) + (watch.mode === "tab" ? " in a tab" : ""),
     watch.paused ? "paused" : "last checked " + ago(watch.lastCheck),
   ].join(" · ");
   $("meta").title = watch.selector || "";
+  const cond = normalizeCondition(watch.cond);
+  $("cond").hidden = !cond;
+  $("cond").textContent = cond
+    ? `You are told about a change only when the watched text then ${conditionLabel(cond)}. Every change is saved here all the same; “not met” marks the versions that do not meet it.`
+    : "";
   const p = $("problem");
   if (watch.error) {
     p.textContent = (ERRORS[watch.error.code] || { text: "The last check did not work." }).text;
@@ -168,7 +175,8 @@ async function load(first) {
   if (!watch) return;
   const had = versions.length;
   versions = got[key] && Array.isArray(got[key].versions) ? got[key].versions : [];
-  if (first) fresh = Math.min(watch.unread || 0, Math.max(0, versions.length - 1));
+  // New since the user last looked: the changes they were told about and the ones a condition held back.
+  if (first) fresh = Math.min((watch.unread || 0) + (watch.held || 0), Math.max(0, versions.length - 1));
   else if (versions.length > had && had) fresh = Math.min(versions.length - 1, fresh + versions.length - had);
   if (first || versions.length !== had || selected >= versions.length) {
     selected = versions.length - 1; // the newest change
@@ -177,7 +185,7 @@ async function load(first) {
   renderHead();
   renderVersions();
   renderDiff();
-  if (watch.unread) send("watch:seen", { id });
+  if (watch.unread || watch.held) send("watch:seen", { id });
 }
 
 // -------------------------------------------------------------------- wiring
@@ -209,8 +217,10 @@ $("check").addEventListener("click", async () => {
   const res = await send("watch:check", { id });
   b.disabled = false;
   $("checkMsg").textContent = !res.ok ? "Could not check."
+    : res.postponed ? "The check was put off: its tab could not be opened, or was closed before it was done."
     : res.error ? "The check did not work."
     : res.changed ? "It changed just now."
+    : res.quiet ? "It changed, but not to what this watch waits for."
     : "No change.";
 });
 

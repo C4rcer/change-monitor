@@ -4,75 +4,12 @@
 // links to is loaded. Only the readable text is kept, one line per block
 // (paragraph, heading, list item, table row), so a change in markup, in a
 // script or in a tracking token never counts as a change.
+//
+// The text rules themselves are in text.js, a classic script: a check "in a
+// tab" loads that same file into the open page.
+import "./text.js";
 
-const SKIP = new Set([
-  "script", "style", "noscript", "template", "iframe", "frame", "object", "embed", "canvas", "svg", "math",
-  "head", "audio", "video", "map", "select", "datalist", "link", "meta", "title",
-]);
-const BLOCK = new Set([
-  "address", "article", "aside", "blockquote", "body", "caption", "dd", "details", "dialog", "div", "dl", "dt",
-  "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup",
-  "hr", "html", "li", "main", "nav", "ol", "p", "pre", "section", "summary", "table", "tbody", "tfoot", "thead",
-  "tr", "ul",
-]);
-const CELL = "\u001f"; // marks the end of a table cell inside a row
-const SPACES = /[\s\u00a0\u1680\u2000-\u200d\u2028\u2029\u202f\u205f\u2060\u3000\ufeff]+/g;
-
-export function squash(text) {
-  return String(text || "").replace(SPACES, " ").trim();
-}
-
-function hiddenByMarkup(el) {
-  if (el.hasAttribute("hidden")) return true;
-  const style = el.getAttribute("style");
-  return !!style && /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)/i.test(style);
-}
-
-/** Readable text of an element: one line per block, no empty lines. */
-export function textOf(root) {
-  const out = [];
-  let cur = "";
-  const flush = () => {
-    if (cur) {
-      const line = cur.includes(CELL)
-        ? cur.split(CELL).map(squash).filter(Boolean).join(" | ")
-        : squash(cur);
-      if (line) out.push(line);
-      cur = "";
-    }
-  };
-  const walk = (node, pre) => {
-    for (let c = node.firstChild; c; c = c.nextSibling) {
-      if (c.nodeType === 3) {
-        if (pre && c.nodeValue.includes("\n")) {
-          const parts = c.nodeValue.split("\n");
-          parts.forEach((part, i) => {
-            if (i) flush();
-            cur += part;
-          });
-        } else {
-          cur += c.nodeValue;
-        }
-        continue;
-      }
-      if (c.nodeType !== 1) continue;
-      const tag = c.localName;
-      if (SKIP.has(tag) || hiddenByMarkup(c)) continue;
-      if (tag === "br") {
-        flush();
-        continue;
-      }
-      const block = BLOCK.has(tag);
-      if (block) flush();
-      walk(c, pre || tag === "pre");
-      if (tag === "td" || tag === "th") cur += CELL;
-      else if (block) flush();
-    }
-  };
-  if (root) walk(root, root.localName === "pre");
-  flush();
-  return out.join("\n");
-}
+export const { squash, textOf } = globalThis.HeronText;
 
 /** Text of a non-HTML answer (plain text, JSON, a feed): its lines, tidied. */
 export function plainText(raw) {

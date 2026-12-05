@@ -3,7 +3,7 @@
   python tools/release.py build
   python tests/screenshots.py          (needs selenium + pillow)
 
-Writes store-assets/screenshots/{1-changes,2-popup,3-pick}.png. The pages being
+Writes store-assets/screenshots/{1-changes,2-popup,3-pick,4-condition}.png. The pages being
 watched are tests/demo/*.html (a made-up shop and a made-up local paper) served
 by tests/server.py; nothing here ships in the add-on. The watches are made the
 real way (popup, picker, real checks against pages that then change); only the
@@ -32,6 +32,7 @@ OUT = ROOT / "store-assets" / "screenshots"
 W, H = 1280, 800
 # 1.5 device pixels per CSS pixel (Firefox only does scales where 60 / scale is a whole number).
 DPR = 1.5
+DASH_W, DASH_H = 1024, 640  # page area for the dashboard picture, in CSS pixels (1536x960 device pixels)
 EURO = "€"
 MIN = 60000
 
@@ -136,7 +137,8 @@ def main():
         wait(lambda: fx.overlay() == "ok", 15)
         fx.card_click("OK")
         kettle = fx.watch(url=SHOP)
-        fx.send("watch:update", id=kettle["id"], patch={"name": "Enamel kettle: price", "interval": 30})
+        # The price watch waits for a price under 20: its row says so, and the drop to 19.99 below is news.
+        fx.send("watch:update", id=kettle["id"], patch={"name": "Enamel kettle: price", "interval": 30, "cond": {"kind": "below", "value": 20}})
 
         # ---- the pages change, Heron notices
         changed = list(HEADLINES)
@@ -211,6 +213,20 @@ def main():
         time.sleep(0.8)
         fx.d.save_screenshot(str(OUT / "1-changes.png"))
         fit(Image.open(OUT / "1-changes.png")).save(OUT / "1-changes.png")
+
+        # ---- 4: saying what to wait for. The edit form is taller than the other pictures' page area,
+        # so this one is taken on a larger page and brought down to 1280x800.
+        print("dashboard viewport:", set_viewport(fx, DASH_W, DASH_H))
+        fx.open_app(f"#edit={kettle['id']}")
+        wait(lambda: fx.xjs("return document.getElementById('editDialog').open && !document.getElementById('editCondNote').hidden"), 8)
+        fx.xjs("document.getElementById('editCondValue').focus();")
+        time.sleep(0.6)
+        print("edit form:", fx.xjs("const r = document.getElementById('editDialog').getBoundingClientRect();"
+                                   "return [Math.round(r.width), Math.round(r.height), Math.round(r.top)];"),
+              fx.xjs("return document.getElementById('editCondNote').textContent"))
+        fx.d.save_screenshot(str(OUT / "4-condition.png"))
+        big = Image.open(OUT / "4-condition.png").convert("RGB").crop((0, 0, round(DASH_W * DPR), round(DASH_H * DPR)))
+        big.resize((W, H), Image.LANCZOS).save(OUT / "4-condition.png")
     finally:
         fx.quit()
         httpd.shutdown()

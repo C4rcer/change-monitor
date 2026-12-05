@@ -333,7 +333,7 @@
     const card = ui.card;
     card.replaceChildren();
     // The state (never the text) is mirrored on the host element.
-    ui.host.setAttribute(ATTR, info.busy ? "busy" : info.code === "jsdrawn" ? "jsdrawn" : info.ok ? "ok" : "problem");
+    ui.host.setAttribute(ATTR, info.busy ? "busy" : info.code === "jsdrawn" ? "jsdrawn" : info.offerTab ? "offer" : info.ok ? "ok" : "problem");
     const mark = info.busy ? "" : info.ok ? "✓ " : "";
     card.append(make("div", "font-weight:700;font-size:14px;margin:0 0 4px;", mark + (info.title || "")));
     if (info.text) card.append(make("div", "color:#d6d6de;", info.text));
@@ -361,9 +361,15 @@
     }
     if (!res) res = { ok: false, title: "Heron did not answer", text: "Open Heron from the toolbar and try again." };
     if (!ui) return; // closed meanwhile
-    if (res.code === "jsdrawn") {
-      showCard(res, [
-        ["Pick another part", true, startPicking],
+    if (res.offerTab) {
+      // A check in the background can not see this part. One in a real tab can: same part, read from this page now.
+      const inTab = ["Watch it in a tab", true, () => {
+        showCard({ busy: true, title: "Reading this part from the page…" });
+        finish({ ...request, mode: "tab" });
+      }];
+      showCard(res, res.code !== "jsdrawn" ? [inTab, ["Cancel", false, cancel]] : [
+        inTab,
+        ["Pick another part", false, startPicking],
         ["Watch the whole page", false, () => {
           ui.box.style.display = "none";
           showCard({ busy: true, title: "Saving the page as it is now…" });
