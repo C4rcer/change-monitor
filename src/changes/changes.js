@@ -149,6 +149,9 @@ function renderHead() {
     watch.paused ? "paused" : "last checked " + ago(watch.lastCheck),
   ].join(" · ");
   $("meta").title = watch.selector || "";
+  // Touch screens show no tooltips: there the watched part is shown as text (changes.css).
+  $("sel").textContent = watch.selector || "";
+  $("sel").hidden = !watch.selector;
   const cond = normalizeCondition(watch.cond);
   $("cond").hidden = !cond;
   $("cond").textContent = cond
@@ -199,6 +202,8 @@ $("versions").addEventListener("click", (e) => {
   opened = new Set();
   renderVersions();
   renderDiff();
+  // On a narrow screen the list comes after the change (changes.css): bring the change into view.
+  if (matchMedia("(max-width: 720px)").matches) $("diffTitle").scrollIntoView({ block: "start" });
 });
 
 $("diff").addEventListener("click", (e) => {

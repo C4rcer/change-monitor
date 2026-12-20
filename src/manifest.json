@@ -2,13 +2,16 @@
   "manifest_version": 3,
   "name": "Heron: Website Change Monitor",
   "short_name": "Heron",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Watch a web page, or one part of it, and get told when it changes. Every check runs in your browser: no account, no server. Free, no ads, no tracking.",
   "browser_specific_settings": {
     "gecko": {
       "id": "heron-website-change-monitor@c4rcer",
       "strict_min_version": "142.0",
       "data_collection_permissions": { "required": ["none"] }
+    },
+    "gecko_android": {
+      "strict_min_version": "142.0"
     }
   },
   "permissions": ["alarms", "storage", "activeTab", "scripting"],

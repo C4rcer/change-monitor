@@ -1,6 +1,6 @@
 # Heron: Website Change Monitor
 
-Firefox add-on (desktop) that watches web pages, or one part of a page, and
+Firefox add-on (desktop and Android) that watches web pages, or one part of a page, and
 tells you when the text changes. Every check runs in the browser: no account,
 no server, no cloud. Free, every feature unlocked, no ads, no tracking,
 optional Ko-fi tip.
@@ -13,11 +13,7 @@ text saved last time, so there are no site-specific parts to break. For a page
 that only shows its text once its scripts have run, or only to you when you
 are signed in, a watch can be checked in a real tab instead.
 
-Desktop only: there is no Android emulator on the build machine, so nothing
-could be tested on Firefox for Android, and two things Heron leans on (the
-number on the toolbar button, and pointing at a part of the page with a mouse)
-are desktop features. The manifest has no `gecko_android` block and the listing
-says so.
+Also on Firefox for Android since 0.3.0: see [Android](#android).
 
 Not part of YouTube/Twitch Enhancer: that add-on only runs on youtube.com and
 twitch.tv, has no alarms, no notifications and nothing that watches pages.
@@ -220,6 +216,45 @@ What it costs, plainly:
 A check that could not connect or timed out is tried again after 10 minutes
 (up to three times) instead of waiting a whole interval.
 
+## Android
+
+Listed for Firefox for Android since 0.3.0 (`gecko_android` in the manifest).
+Heron works the same there, with these differences:
+
+- The popup opens from Firefox's menu, Extensions, Heron, and fills the
+  screen (`html.android` in `popup.css`; on a computer the panel stays 400 px).
+  The number of watches with something new shows next to Heron in that menu.
+- Picking one part goes by touch when the screen can not hover
+  (`(hover: none)`; Firefox for Android on the emulator does not match
+  `(pointer: coarse)`, so the picker does not ask about the pointer). A tap
+  outlines, and buttons widen, narrow, save and cancel. Firefox shows a page
+  without a viewport tag zoomed out, and the user can pinch any page: the
+  picker then scales its bar, label and card by `1 / visualViewport.scale` and
+  places them on the part of the page that is shown, so they keep their size
+  on the screen.
+- Firefox for Android has no `browser.windows`, and `tabs.create` refuses the
+  whole call when it is asked for `muted`. A check in a tab opens an unmuted
+  tab next to the one in front, for the few seconds the check takes. With a
+  private tab in front, that tab would open privately when Heron is allowed in
+  private tabs, and `tabs.create` fails with "Cannot create new tab" when it is
+  not. Either way the check is put off (`private`) and tried again after 10
+  minutes, or after the watch's interval when that is shorter; a watch whose checks in a tab are put off for more than a day
+  says so in its row, on both platforms.
+- Notifications are Android notifications: they show only if Android allows
+  Firefox to post them (Settings, Apps, Firefox, Notifications). The settings
+  page says so on Android.
+- Checks run while Firefox runs. Android can stop Firefox in the background;
+  the alarm wakes the event page again once Firefox runs.
+
+Tested by hand on the Android emulator (Android 16, x86_64) with Firefox for
+Android 162.0, with a debug copy under its own gecko id, driven over adb and
+Firefox's remote debugging protocol: the popup at 360 dp wide without sideways
+scrolling, Firefox's prompt for one site, picking a price by touch (also on a
+zoomed-out page without a viewport tag), a background check and a check in a
+tab that each found the new price, a check put off while a private tab was in
+front, the notification permission prompt and a notification created by an
+alarm check, and the dashboard at 360 dp without sideways scrolling.
+
 ## The background page
 
 `background.js` is a non-persistent event page (an ES module). Firefox stops it
@@ -290,22 +325,23 @@ tools/release.py           build / lint / submit / status / contrib / screenshot
 ```powershell
 python tools/release.py lint                 # build + web-ext lint the zip (expect 0/0/0)
 python -m pip install selenium pillow        # once, ideally in a venv, for the tests
-python tests/e2e_firefox.py                  # all six sessions, 318 checks, about 5 minutes
+python tests/e2e_firefox.py                  # all six sessions, 322 checks, about 5 minutes
 python tests/e2e_firefox.py prompt           # one session by name
 python tests/screenshots.py                  # regenerate store screenshots
 ```
 
 The E2E installs the extracted built zip in throwaway headless, muted Firefox
 profiles and serves pages from `tests/server.py` under made-up host names
-(`network.dns.localDomains`). The pages change between checks. Result on Firefox 147: 318 of 318.
+(`network.dns.localDomains`). The pages change between checks. Result on Firefox 147.0.3
+(2026-12-15, version 0.3.0): 322 of 322.
 
 | Session | Checks | What it covers |
 | --- | --- | --- |
-| `main` | 174 | The whole add-on, with the popup opened in a tab and optional permissions granted without the prompt (`extensions.webextOptionalPermissionPrompts=false`; asking still takes a real click). Adding a page; a check that finds nothing although the page's scripts, styles and tokens differ on every request; a check that finds a change; the change view (added, removed, edited words, folding, older changes); picking one part with the mouse (outline, arrow keys, Esc, an element without an id, a page with a strict CSP, the same part twice); parts drawn by JavaScript; the schedule through the alarm, pause and resume, spacing on one site; every kind of problem; the storage limits; character sets, tables, plain text; notifications; edit, delete, export and import; the Ko-fi links; and that no check in the whole run carried a cookie. |
-| `prompt` | 21 | The real toolbar button, the real popup and Firefox's real permission prompt, answered "no" and then "yes": from the popup (one site, then a second site), from the dashboard's add form, and for notifications. Shows that the prompt names exactly one site and that activeTab alone gives the popup the tab's address. |
+| `main` | 176 | The whole add-on, with the popup opened in a tab and optional permissions granted without the prompt (`extensions.webextOptionalPermissionPrompts=false`; asking still takes a real click). Adding a page; a check that finds nothing although the page's scripts, styles and tokens differ on every request; a check that finds a change; the change view (added, removed, edited words, folding, older changes); picking one part with the mouse (outline, arrow keys, Esc, an element without an id, a page with a strict CSP, the same part twice); parts drawn by JavaScript; the schedule through the alarm, pause and resume, spacing on one site; every kind of problem; the storage limits; character sets, tables, plain text; notifications; edit, delete, export and import; the Ko-fi links; and that no check in the whole run carried a cookie. Offered on Firefox for Android (`gecko_android`), the note about Android's own notification setting hidden on a computer, and at a phone's width (360 px) nothing sticking out sideways on the popup, the dashboard, the edit form and the changes page. |
+| `prompt` | 22 | The real toolbar button, the real popup and Firefox's real permission prompt, answered "no" and then "yes": from the popup (one site, then a second site), from the dashboard's add form, and for notifications. Shows that the prompt names exactly one site and that activeTab alone gives the popup the tab's address, and that the real toolbar panel is 400 px wide and as tall as what it shows. |
 | `suspend` | 18 | `extensions.background.idle.timeout` set to 2 s. The background page is seen "stopped", the alarm wakes it on time and the change is found from what was stored, the badge survives, a click wakes it, and a half-finished "watch one part" still lands after a stop. A check in a tab that takes about ten seconds runs to its end under that timeout, and a check tab that was left on record is closed when the background page starts again. |
 | `control` | 1 | The same add-on with the `content_security_policy` line removed: the `http://` check on a non-loopback host fails and the server never sees a request. |
-| `tab` | 59 | Watches that are checked in a tab. From the picker on a part drawn by JavaScript (read from the user's own tab, no second load); one check opens one muted tab in the window that does not have the focus, loads the page once and closes it; how long an unchanged and a changed page are given; a part that is filled in late, one that never stops changing; what a tab reads that the background does not (style sheets, `display: contents`, a closed `<details>`, open and closed shadow roots, slots); switching in the edit form and by the "Check in a tab instead" link; a page behind a sign-in (only tabs carry the cookie, signed out and in again); 404 and 500 in a tab, a forward to another site, a download and an image (no tab, nothing downloaded), a site that does not answer; the user closing the tab; one tab at a time during "Check all now"; a watch asked for twice is checked once; that a tab check is a visit in Firefox's history. |
+| `tab` | 60 | Watches that are checked in a tab. From the picker on a part drawn by JavaScript (read from the user's own tab, no second load); one check opens one muted tab in the window that does not have the focus, loads the page once and closes it; how long an unchanged and a changed page are given; a part that is filled in late, one that never stops changing; what a tab reads that the background does not (style sheets, `display: contents`, a closed `<details>`, open and closed shadow roots, slots); switching in the edit form and by the "Check in a tab instead" link; a page behind a sign-in (only tabs carry the cookie, signed out and in again); 404 and 500 in a tab, a forward to another site, a download and an image (no tab, nothing downloaded), a site that does not answer; the user closing the tab; one tab at a time during "Check all now"; a watch asked for twice is checked once; that a tab check is a visit in Firefox's history; checks in a tab put off for more than a day in a row (still put off, and the watch's row says so). |
 | `cond` | 45 | Conditions. How numbers are read (the 47 ways of writing one in `tests/numbers.json`, run in Firefox with the shipped module), the four kinds, the add and edit forms with their checks and their "Heron reads ... right now" line, a change that is held back and one that is news (badge, row, totals, notification, and the number in the notification), the changes page ("not met", marking as seen), a condition together with a check in a tab, export and import of both, and files with values that can not be used. |
 
 Things measured in Firefox 147 while building this:

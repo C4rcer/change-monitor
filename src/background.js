@@ -8,7 +8,8 @@
 // Jobs:
 //   1. check watched pages on their schedule (one alarm, set to the next due watch),
 //   2. compare what the server sent with the last saved version,
-//   3. show changes on the toolbar button and, if switched on, as a notification,
+//   3. show changes on Heron's button (in the toolbar, or in Firefox's menu on
+//      Android) and, if switched on, as a notification,
 //   4. be the only writer of the watch list, so two pages can not overwrite each other.
 //
 // A check is a plain GET without cookies, straight from this browser to the
@@ -335,8 +336,12 @@ async function isPage(url) {
   }
 }
 
-/** A normal window for the check tab: one the user is not looking at, if there is one. */
+/**
+ * A normal window for the check tab: one the user is not looking at, if there is one.
+ * Firefox for Android has no windows: there the answer is { id: null } and the tab goes in its one tab list.
+ */
 async function windowForTab() {
+  if (!browser.windows) return { id: null };
   let all = [];
   try {
     all = await browser.windows.getAll({ windowTypes: ["normal"] });
@@ -424,11 +429,31 @@ async function renderPage(url, selector, known) {
   return oneTab(async () => {
     const win = await windowForTab();
     if (!win) return { ok: false, code: "postponed" }; // no window to open a tab in: later
+    const props = { url, active: false };
+    if (win.id == null) {
+      // Firefox for Android puts a new tab next to the one in front. With a private tab there, and Heron allowed
+      // in private tabs, it would open privately: put the check off before opening anything.
+      const [front] = await browser.tabs.query({ active: true }).catch(() => []);
+      if (front && front.incognito) return { ok: false, code: "private" };
+    } else {
+      // A computer: muted, in a window the user is not looking at. Firefox for Android has no windows and
+      // refuses the whole call when it is asked to mute.
+      props.muted = true;
+      props.windowId = win.id;
+    }
     let tab;
     try {
-      tab = await browser.tabs.create({ url, active: false, muted: true, windowId: win.id });
+      tab = await browser.tabs.create(props);
     } catch (e) {
+      // Firefox for Android refuses the tab while it shows a private tab and Heron is not allowed in private ones.
+      if (win.id == null) return { ok: false, code: "private" };
       return { ok: false, code: "network", detail: String((e && e.message) || e) };
+    }
+    if (tab.incognito) {
+      // Firefox for Android opens it as a private tab while it shows one (if Heron is allowed there). A private
+      // tab has none of the user's sign-ins, so it would read the page wrongly: put the check off instead.
+      await browser.tabs.remove(tab.id).catch(() => {});
+      return { ok: false, code: "private" };
     }
     await browser.storage.session.set({ [KEYS.checkTab]: tab.id }).catch(() => {});
     try {
@@ -529,15 +554,26 @@ async function checkOnce(id, { page = null, seen = null } = {}) {
     const out = { id, name: w.name, url: w.url, changed: false, quiet: false, baseline: false, postponed: false, error: null, sample: "", now: "" };
     if (!res.ok) {
       const offline = navigator.onLine === false && (res.code === "network" || res.code === "timeout");
-      if (offline || res.code === "postponed") {
+      const putOff = res.code === "postponed" || res.code === "private";
+      if (offline || putOff) {
         // Nothing wrong with the watch: no connection, or no tab could be opened or kept open for it.
         w.nextCheck = now + Math.min(every, LIMITS.retryMinutes * 60000);
-        out.postponed = res.code === "postponed";
+        out.postponed = putOff;
+        if (putOff) {
+          // A check in a tab may wait a while, but not for ever without a word: after a day its row says why.
+          w.putOff = w.putOff || now;
+          if (now - w.putOff > LIMITS.putOffMs) {
+            const prev = w.error;
+            const same = prev && prev.code === res.code;
+            w.error = { code: res.code, detail: "", since: w.putOff, count: same ? prev.count + 1 : 1 };
+          }
+        }
       } else {
         const prev = w.error;
         const same = prev && prev.code === res.code;
         w.error = { code: res.code, detail: clip(res.detail || "", 200), since: same ? prev.since : now, count: same ? prev.count + 1 : 1 };
         w.lastCheck = now;
+        w.putOff = 0;
         const soon = (res.code === "network" || res.code === "timeout") && w.error.count <= 3;
         w.nextCheck = now + (soon ? Math.min(every, LIMITS.retryMinutes * 60000) : every);
         out.error = res.code;
@@ -547,6 +583,7 @@ async function checkOnce(id, { page = null, seen = null } = {}) {
       const snap = await getSnap(id);
       const latest = snap.versions[snap.versions.length - 1];
       w.error = null;
+      w.putOff = 0;
       w.lastCheck = now;
       w.nextCheck = now + every;
       w.size = res.text.length;
@@ -671,7 +708,8 @@ async function notify(results) {
 function onNotificationClicked(nid) {
   const m = /^change:([0-9a-f]+):/.exec(nid);
   const url = m ? "changes/changes.html?id=" + m[1] : "app/app.html";
-  browser.tabs.create({ url: browser.runtime.getURL(url) });
+  // Firefox for Android refuses it while it shows a private tab and Heron is not allowed in private ones.
+  browser.tabs.create({ url: browser.runtime.getURL(url) }).catch(() => {});
   browser.notifications.clear(nid);
 }
 
@@ -740,6 +778,7 @@ async function addWatch(spec, { page = null, seen = null, check = true } = {}) {
     lastCheck: 0,
     lastChange: 0,
     nextCheck: now,
+    putOff: 0, // since when every check in a tab has been put off; 0 while they are not
     unread: 0,
     changes: 0,
     size: 0,
@@ -887,7 +926,7 @@ async function pickingFor(sender) {
  */
 async function pickChosen(msg, sender) {
   const p = await pickingFor(sender);
-  if (!p) return { ok: false, code: "stale", title: "Picking timed out", text: "Open Heron from the toolbar and start again." };
+  if (!p) return { ok: false, code: "stale", title: "Picking timed out", text: "Open Heron again and start over." };
   const candidates = (Array.isArray(msg.candidates) ? msg.candidates : [])
     .filter((s) => typeof s === "string" && s && s.length <= LIMITS.selectorChars)
     .slice(0, 6);
@@ -945,7 +984,7 @@ async function pickInTab(p, candidates, sender) {
 
 async function pickWhole(sender) {
   const p = await pickingFor(sender);
-  if (!p) return { ok: false, code: "stale", title: "Picking timed out", text: "Open Heron from the toolbar and start again." };
+  if (!p) return { ok: false, code: "stale", title: "Picking timed out", text: "Open Heron again and start over." };
   await store.remove(KEYS.pending);
   const seen = await textOnScreen(p.tabId, p.url);
   return describe(await addWatch({ url: p.url, name: p.title, selector: "", interval: p.interval }, { seen }), "this page");
@@ -978,7 +1017,7 @@ async function updateWatch(id, patch) {
     if (reset) {
       // Another address, another part or another way of reading it: the old versions no longer compare.
       oldOrigin = originPattern(w.url);
-      Object.assign(next, { lastCheck: 0, lastChange: 0, unread: 0, held: 0, error: null, warn: null, delta: null, size: 0, truncated: false, nextCheck: Date.now() });
+      Object.assign(next, { lastCheck: 0, lastChange: 0, unread: 0, held: 0, error: null, warn: null, delta: null, size: 0, truncated: false, putOff: 0, nextCheck: Date.now() });
       await store.remove(KEYS.snap(id));
     } else if (next.interval !== w.interval) {
       next.nextCheck = Math.min(w.nextCheck || 0, (w.lastCheck || Date.now()) + next.interval * 60000);
@@ -1022,6 +1061,7 @@ function setPaused(id, paused) {
   return mutate((list) => {
     const w = list.find((x) => x.id === id);
     if (!w) return { ok: false, code: "gone" };
+    if (w.paused !== !!paused) w.putOff = 0; // a pause ends a run of put-off checks
     w.paused = !!paused;
     if (!w.paused) w.nextCheck = Math.min(w.nextCheck || 0, Date.now());
     return { ok: true };

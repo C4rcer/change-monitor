@@ -3,7 +3,8 @@
 // "Watch this page" was pressed in Heron's popup for this tab.
 //
 // Two jobs:
-//   1. let the user point at the part of the page to watch and click it,
+//   1. let the user point at the part of the page to watch and click it
+//      (on a touch screen: tap it, then tap it again or press "Watch this"),
 //   2. show the result of adding a watch ("Heron is watching this part").
 //
 // It reads the clicked element's text and works out CSS selectors for it;
@@ -30,13 +31,21 @@
     "opacity:1", "visibility:visible", "transform:none", "filter:none", "max-width:none", "max-height:none",
   ].map((d) => d + " !important").join(";");
   const BLOCKED = ["mousedown", "mouseup", "pointerdown", "pointerup", "dblclick", "auxclick", "contextmenu"];
+  // A touch screen (Firefox for Android): no pointer that hovers, so nothing can be outlined before a tap,
+  // and no arrow keys or Esc. Whether the pointer counts as coarse does not matter for that.
+  const TOUCH = "(hover: none)";
+  const TOUCHES = ["touchstart", "touchend"]; // kept from the page while picking, without stopping its scrolling
 
   let ui = null;
   let picking = false;
+  let touch = false; // picking by touch: a tap only outlines, and buttons widen, narrow, save and cancel
+  let bar = null; // those buttons, while picking by touch
   let chain = []; // the element under the pointer and its ancestors, innermost first
   let level = 0; // how far up the chain the selection was widened
   let frame = 0;
   let closeTimer = 0;
+  let hintTop = false; // the hint sits at the top, out of the way of what is outlined
+  let fitted = false; // the hint and the card are sized for a zoomed page (fitPanels)
   let every = "";
 
   // ------------------------------------------------------------------ overlay
@@ -77,6 +86,11 @@
       // Still a fixed overlay with the highest z-index.
     }
     ui = { host, box, tag, hint, card };
+    fitted = false;
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener("resize", fitPanels);
+      window.visualViewport.addEventListener("scroll", fitPanels);
+    }
   }
 
   function teardown() {
@@ -84,6 +98,49 @@
     clearTimeout(closeTimer);
     if (ui) ui.host.remove();
     ui = null;
+    if (window.visualViewport) {
+      window.visualViewport.removeEventListener("resize", fitPanels);
+      window.visualViewport.removeEventListener("scroll", fitPanels);
+    }
+  }
+
+  // ------------------------------------------------------------ zoomed pages
+  // Firefox for Android shows a page without a viewport tag zoomed out, and pinching zooms any page. Picking by
+  // touch, the hint, the card and the label then keep their size on the screen and stay on the part shown.
+
+  /** How much to enlarge what Heron shows so it looks its normal size: 1 unless the page is zoomed. */
+  function zoomOf() {
+    const vv = window.visualViewport;
+    if (!vv || !matchMedia(TOUCH).matches || !(vv.scale > 0) || Math.abs(vv.scale - 1) < 0.05) return 1; // a card can show without picking first
+    return 1 / vv.scale;
+  }
+
+  function fitPanels() {
+    if (!ui) return;
+    const z = zoomOf();
+    const h = ui.hint.style;
+    const c = ui.card.style;
+    if (z === 1) {
+      if (!fitted) return;
+      fitted = false; // back to the plain layout of build() and pointAt()
+      Object.assign(h, { left: "50%", right: "", transform: "translateX(-50%)", transformOrigin: "", maxWidth: "92vw",
+        bottom: hintTop ? "auto" : "18px", top: hintTop ? "18px" : "auto" });
+      Object.assign(c, { left: "", right: "16px", top: "16px", transform: "", transformOrigin: "", maxWidth: "calc(100vw - 32px)" });
+      redraw();
+      return;
+    }
+    fitted = true;
+    const vv = window.visualViewport;
+    const shown = vv.width * vv.scale; // the width on the screen, in the enlarged panels' own px
+    // The hint: centered at the bottom (or the top) of what is shown.
+    Object.assign(h, { transformOrigin: "0 0", maxWidth: Math.round(shown * 0.92) + "px", right: "auto", bottom: "auto",
+      left: vv.offsetLeft + vv.width / 2 + "px" });
+    if (hintTop) Object.assign(h, { top: vv.offsetTop + 18 * z + "px", transform: `scale(${z}) translateX(-50%)` });
+    else Object.assign(h, { top: vv.offsetTop + vv.height - 18 * z + "px", transform: `scale(${z}) translate(-50%, -100%)` });
+    // The card: at the top right of what is shown.
+    Object.assign(c, { transformOrigin: "0 0", maxWidth: Math.round(shown - 32) + "px", right: "auto",
+      left: vv.offsetLeft + vv.width - 16 * z + "px", top: vv.offsetTop + 16 * z + "px", transform: `scale(${z}) translateX(-100%)` });
+    redraw();
   }
 
   // ------------------------------------------------------------------ picking
@@ -96,6 +153,7 @@
     frame = 0;
     if (!ui) return;
     const el = current();
+    syncBar(el);
     if (!el || !el.isConnected) {
       ui.box.style.display = "none";
       ui.tag.style.display = "none";
@@ -118,6 +176,17 @@
     t.display = "block";
     t.left = Math.max(4, Math.min(r.left - 2, window.innerWidth - 200)) + "px";
     t.top = (r.top >= 30 ? r.top - 28 : Math.min(r.bottom + 6, window.innerHeight - 26)) + "px";
+    const z = zoomOf();
+    if (z !== 1) {
+      // A zoomed page: the label keeps its size on the screen, just above (or under) the outline.
+      const vv = window.visualViewport;
+      const above = r.top - 30 * z >= vv.offsetTop;
+      Object.assign(t, { maxWidth: Math.round(vv.width * vv.scale * 0.8) + "px", transformOrigin: "0 0",
+        left: Math.max(vv.offsetLeft + 4 * z, r.left - 2) + "px", top: (above ? r.top - 4 : r.bottom + 4) + "px",
+        transform: above ? `scale(${z}) translateY(-100%)` : `scale(${z})` });
+    } else if (t.transform) {
+      Object.assign(t, { transform: "", transformOrigin: "", maxWidth: "min(420px,80vw)" });
+    }
   }
 
   function redraw() {
@@ -128,18 +197,28 @@
     return !!ui && e.target === ui.host;
   }
 
-  function onMove(e) {
-    if (ours(e) || !e.isTrusted) return;
-    const el = e.target && e.target.nodeType === 1 ? e.target : null;
-    if (!el || el === chain[0]) return;
+  /** Outline `el` and its ancestors, from the innermost one. `y` is where the pointer, or the finger, is. */
+  function pointAt(el, y) {
     chain = [];
     for (let n = el; n && n.nodeType === 1 && n !== document.body && n !== document.documentElement; n = n.parentElement) chain.push(n);
     level = 0;
     // Keep the hint out of the way of what is being pointed at.
-    const low = e.clientY > window.innerHeight - 90;
+    const z = zoomOf();
+    const vv = window.visualViewport;
+    const bottom = z !== 1 ? vv.offsetTop + vv.height : window.innerHeight;
+    const low = y > bottom - (touch ? ui.hint.offsetHeight + 40 : 90) * z;
     ui.hint.style.bottom = low ? "auto" : "18px";
     ui.hint.style.top = low ? "18px" : "auto";
+    hintTop = low;
+    if (touch) fitPanels();
     redraw();
+  }
+
+  function onMove(e) {
+    if (touch || ours(e) || !e.isTrusted) return;
+    const el = e.target && e.target.nodeType === 1 ? e.target : null;
+    if (!el || el === chain[0]) return;
+    pointAt(el, e.clientY);
   }
 
   function swallow(e) {
@@ -148,12 +227,34 @@
     e.stopImmediatePropagation();
   }
 
+  /** While picking by touch, touches reach no page script. They are not cancelled: the page still scrolls, a tap still clicks. */
+  function hush(e) {
+    if (!ours(e)) e.stopImmediatePropagation();
+  }
+
   function onClick(e) {
     if (ours(e)) return;
     swallow(e);
     if (e.button !== 0 || !e.isTrusted) return; // a page script can not click for the user
+    if (touch) {
+      // A tap only outlines. The same tap again, or "Watch this", saves what is outlined.
+      const el = e.target && e.target.nodeType === 1 ? e.target : null;
+      if (el && el === chain[0]) choose();
+      else if (el) pointAt(el, e.clientY);
+      return;
+    }
     if (!current()) onMove(e);
     choose();
+  }
+
+  function wider() {
+    if (level < chain.length - 1) level++;
+    redraw();
+  }
+
+  function narrower() {
+    if (level > 0) level--;
+    redraw();
   }
 
   function onKey(e) {
@@ -161,49 +262,100 @@
     if (e.key === "Escape") {
       swallow(e);
       cancel();
+    } else if (touch && ours(e)) {
+      return; // a key on one of the touch buttons: the button answers it
     } else if (e.key === "ArrowUp") {
       swallow(e);
-      if (level < chain.length - 1) level++;
-      redraw();
+      wider();
     } else if (e.key === "ArrowDown") {
       swallow(e);
-      if (level > 0) level--;
-      redraw();
+      narrower();
     } else if (e.key === "Enter" && current()) {
       swallow(e);
       choose();
     }
   }
 
+  /** The touch buttons, under the hint: what the arrow keys, Enter and Esc do with a mouse and keyboard. */
+  function touchBar() {
+    bar = {
+      wider: barButton("Wider", false, wider),
+      narrower: barButton("Narrower", false, narrower),
+      watch: barButton("Watch this", true, choose),
+    };
+    const row = make("div", "display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:8px;pointer-events:auto;");
+    row.append(bar.wider, bar.narrower, bar.watch, barButton("Cancel", false, cancel));
+    return row;
+  }
+
+  /** A touch button: at least 40 px tall for a finger. A tap, or Enter or Space when it has the focus, runs it once. */
+  function barButton(label, primary, onPress) {
+    const b = make("button",
+      "all:unset;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:6px 14px;" +
+      "border-radius:8px;cursor:pointer;font:600 13px/16px system-ui,sans-serif;" +
+      (primary ? "background:" + ACCENT + ";color:#fff;" : "background:rgba(255,255,255,.14);color:#fff;"), label);
+    b.type = "button";
+    b.addEventListener("click", (e) => {
+      if (e.isTrusted) onPress();
+    });
+    return b;
+  }
+
+  /** The touch buttons can only do what makes sense for what is outlined now. */
+  function syncBar(el) {
+    if (!bar) return;
+    const set = (b, on) => {
+      b.disabled = !on;
+      b.style.opacity = on ? "1" : ".4";
+    };
+    set(bar.wider, level < chain.length - 1);
+    set(bar.narrower, level > 0);
+    set(bar.watch, !!el && el.isConnected);
+  }
+
   function startPicking() {
     if (!ui) build();
+    stopPicking(); // started again (from the popup, or "Pick another part"): afresh, for the screen there is now
     clearTimeout(closeTimer);
     ui.card.style.display = "none";
-    ui.hint.textContent = "Click the part of the page to watch   ·   ↑ wider   ↓ narrower   ·   Esc to cancel";
+    touch = matchMedia(TOUCH).matches;
+    if (touch) {
+      ui.hint.replaceChildren(make("div", "", "Tap the part of the page to watch"), touchBar());
+      ui.hint.style.pointerEvents = "auto"; // a tap on the hint is no tap on the page under it
+    } else {
+      ui.hint.textContent = "Click the part of the page to watch   ·   ↑ wider   ↓ narrower   ·   Esc to cancel";
+      ui.hint.style.pointerEvents = "none"; // the pointer can point at what is under it
+    }
     ui.hint.style.display = "block";
+    hintTop = ui.hint.style.top === "18px";
+    if (touch) fitPanels();
     ui.box.style.display = "none";
     ui.host.setAttribute(ATTR, "picking");
     chain = [];
     level = 0;
-    if (picking) return;
+    syncBar(null);
     picking = true;
-    window.addEventListener("mousemove", onMove, true);
+    // By touch there is no hovering: a tap outlines (onClick), and no stray mouse event may do it instead.
+    if (!touch) window.addEventListener("mousemove", onMove, true);
     window.addEventListener("click", onClick, true);
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("scroll", redraw, true);
     window.addEventListener("resize", redraw, true);
     for (const type of BLOCKED) window.addEventListener(type, swallow, true);
+    if (touch) for (const type of TOUCHES) window.addEventListener(type, hush, { capture: true, passive: true });
   }
 
   function stopPicking() {
     if (!picking) return;
     picking = false;
+    bar = null;
     window.removeEventListener("mousemove", onMove, true);
     window.removeEventListener("click", onClick, true);
     window.removeEventListener("keydown", onKey, true);
     window.removeEventListener("scroll", redraw, true);
     window.removeEventListener("resize", redraw, true);
     for (const type of BLOCKED) window.removeEventListener(type, swallow, true);
+    for (const type of TOUCHES) window.removeEventListener(type, hush, true);
     if (ui) {
       ui.hint.style.display = "none";
       ui.tag.style.display = "none";
@@ -314,7 +466,8 @@
   function button(label, primary, onPress) {
     const b = make("button",
       "all:unset;box-sizing:border-box;padding:6px 12px;border-radius:7px;cursor:pointer;font:600 12.5px/16px system-ui,sans-serif;" +
-      (primary ? "background:" + ACCENT + ";color:#fff;" : "background:rgba(255,255,255,.12);color:#fff;"), label);
+      (primary ? "background:" + ACCENT + ";color:#fff;" : "background:rgba(255,255,255,.12);color:#fff;") +
+      (matchMedia(TOUCH).matches ? "display:inline-flex;align-items:center;min-height:40px;" : ""), label); // big enough for a finger
     b.setAttribute("role", "button");
     b.tabIndex = 0;
     b.addEventListener("click", (e) => {
@@ -350,6 +503,7 @@
       closeTimer = setTimeout(teardown, info.warn || !info.ok ? 14000 : 6000);
     }
     card.style.display = "block";
+    fitPanels();
   }
 
   async function finish(request) {
@@ -359,7 +513,7 @@
     } catch {
       res = null;
     }
-    if (!res) res = { ok: false, title: "Heron did not answer", text: "Open Heron from the toolbar and try again." };
+    if (!res) res = { ok: false, title: "Heron did not answer", text: "Open Heron again and start over." };
     if (!ui) return; // closed meanwhile
     if (res.offerTab) {
       // A check in the background can not see this part. One in a real tab can: same part, read from this page now.

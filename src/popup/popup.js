@@ -5,8 +5,13 @@ import { createList } from "../shared/list.js";
 
 const $ = (id) => document.getElementById(id);
 
+// Firefox for Android shows the popup full screen: it may fill the width there (popup.css).
+browser.runtime.getPlatformInfo().then((info) => {
+  if (info.os === "android") document.documentElement.classList.add("android");
+}, () => {});
+
 // ?tab=<id>&url=...&title=... drives the popup from a normal tab (the E2E and the
-// listing screenshots). Opened from the toolbar, Firefox tells us the tab itself.
+// listing screenshots). Opened as Heron's popup, Firefox tells us the tab itself.
 const params = new URLSearchParams(location.search);
 const forcedTab = params.has("tab") ? Number(params.get("tab")) : null;
 
@@ -54,7 +59,7 @@ function renderHere() {
   $("hereForm").hidden = !ok;
   if (!ok) {
     $("hereTitle").textContent = "This page can't be watched";
-    $("hereUrl").textContent = "Heron watches regular web pages (http and https). Open one and click the toolbar button again, or add an address under “All watches”.";
+    $("hereUrl").textContent = "Heron watches regular web pages (http and https). Go to one and open Heron again, or add an address under “All watches”.";
     $("hereUrl").style.whiteSpace = "normal";
     return;
   }
@@ -150,7 +155,7 @@ function begin(mode) {
     // "page": the result arrives through storage (see showLastAdd).
   }, () => {
     busy = false;
-    showMsg("Firefox did not show its permission prompt. Close this panel and try again.", "warn");
+    showMsg("Firefox did not show its permission prompt. Close Heron and try again.", "warn");
     renderHere();
   });
 }

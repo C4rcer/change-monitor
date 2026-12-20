@@ -9,6 +9,8 @@ import { KIND_LABELS, normalizeCondition, conditionNow } from "../shared/conditi
 
 const $ = (id) => document.getElementById(id);
 const EXPORT_KIND = "heron-watch-list";
+// Asked once: a few things work differently in Firefox for Android, and this page says so there.
+const onAndroid = browser.runtime.getPlatformInfo().then((p) => p.os === "android", () => false);
 
 let watches = [];
 let settings = { ...DEFAULT_SETTINGS };
@@ -252,6 +254,11 @@ function editFromHash() {
 // ------------------------------------------------------------------ settings
 
 $("defEvery").addEventListener("change", () => send("settings:set", { patch: { interval: clampInterval($("defEvery").value) } }));
+
+// Android shows a notification only if Firefox may post them, which Android asks about on its own.
+onAndroid.then((yes) => {
+  $("notifyAndroid").hidden = !yes;
+});
 
 $("notify").addEventListener("change", async () => {
   const box = $("notify");

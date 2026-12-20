@@ -61,6 +61,7 @@ select, input[type="text"], input[type="url"] {
 .w-name { display: block; font-weight: 650; color: var(--fg); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 a.w-name:hover { text-decoration: underline; }
 .w-meta { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.w-sel { display: none; color: var(--muted); font: 11.5px/1.4 ui-monospace, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
 .w-cond { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .w-status { margin-top: 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .chip { display: inline-block; padding: 1px 7px; margin-right: 4px; border-radius: 999px; background: var(--bg2); color: var(--muted); font-size: 11px; font-weight: 700; white-space: nowrap; }
@@ -71,3 +72,14 @@ a.w-name:hover { text-decoration: underline; }
 .w-actions { display: flex; flex-wrap: wrap; gap: 4px; justify-content: flex-end; }
 .watch.is-changed .w-name::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 50%; background: var(--accent); vertical-align: 1px; }
 .watch.is-paused .w-name { color: var(--muted); }
+
+/* A touch screen shows no tooltips: the whole address and the watched part are shown in the row instead. */
+@media (hover: none) {
+  .w-meta { white-space: normal; overflow-wrap: anywhere; }
+  .w-sel { display: block; }
+}
+/* Fingers need bigger targets. Only heights and the buttons themselves grow: the popup keeps its width. */
+@media (pointer: coarse) {
+  .icon-btn { min-width: 40px; min-height: 40px; }
+  .link { padding-top: 10px; padding-bottom: 10px; }
+}

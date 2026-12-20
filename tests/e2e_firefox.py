@@ -35,6 +35,7 @@ import tempfile
 import time
 import zipfile
 from pathlib import Path
+from urllib.parse import urlencode
 
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -114,6 +115,51 @@ def close_card(fx):
         wait(lambda: fx.overlay() is None, 3)
 
 
+def real_panel(fx):
+    """The real toolbar panel once its size holds still: [width, height] of the browser element Firefox shows the
+    popup in (Firefox sizes it to the popup's content), and what the popup measures inside it."""
+    sizes = []
+
+    def still():
+        sizes.append(fx.chrome("""
+          const b = document.querySelector("browser.webextension-popup-browser");
+          if (!b) return null;
+          const r = b.getBoundingClientRect();
+          return [Math.round(r.width), Math.round(r.height)];"""))
+        return len(sizes) >= 3 and sizes[-1] is not None and sizes[-1] == sizes[-2] == sizes[-3]
+
+    wait(still, 6, 0.25)
+    inside = fx.frame_eval("popup", """
+      const d = content.document;
+      return { width: content.innerWidth, scroll: d.documentElement.scrollWidth, body: d.body.offsetWidth,
+               height: d.documentElement.getBoundingClientRect().height };""")
+    return (sizes[-1] if sizes else None), (inside if isinstance(inside, dict) else {})
+
+
+def narrow(fx, path, width=360):
+    """Lay out one of Heron's pages `width` CSS px wide, as on a phone, in a frame on the add-on page that is open.
+    Returns the frame's width and how many px the page, and a dialog that is open in it, stick out sideways."""
+    return fx.api("""
+      const [path, width] = arguments;
+      const f = document.createElement("iframe");
+      f.style.cssText = "position:fixed;left:0;top:0;border:0;z-index:99;height:900px;width:" + width + "px";
+      const loaded = new Promise((r) => f.addEventListener("load", r, { once: true }));
+      f.src = path;
+      document.body.append(f);
+      try {
+        await loaded;
+        const doc = f.contentDocument;
+        for (let i = 0; i < 80 && doc.body.dataset.ready !== "1"; i++) await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => setTimeout(r, 500));
+        const root = doc.documentElement;
+        const dialog = doc.querySelector("dialog[open]");
+        return { ready: doc.body.dataset.ready === "1", width: f.contentWindow.innerWidth,
+                 over: root.scrollWidth - root.clientWidth, dialog: dialog ? dialog.scrollWidth - dialog.clientWidth : null };
+      } finally {
+        f.remove();
+      }""", path, width)
+
+
 # =================================================================== main
 
 def session_main(unpacked):
@@ -134,7 +180,9 @@ def session_main(unpacked):
               "upgrade-insecure-requests" not in json.dumps(man.get("content_security_policy", {}))
               and "script-src 'self'" in man["content_security_policy"]["extension_pages"])
         shipped = json.loads((unpacked / "manifest.json").read_text(encoding="utf-8"))
-        check("desktop only: no gecko_android in the manifest", "gecko_android" not in shipped["browser_specific_settings"])
+        check("Firefox for Android too: gecko_android in the manifest, from version 142",
+              shipped["browser_specific_settings"].get("gecko_android") == {"strict_min_version": "142.0"},
+              shipped["browser_specific_settings"].get("gecko_android"))
         check("no site access at install", fx.origins() == [], fx.origins())
         check("badge empty at install", fx.badge() == "", fx.badge())
         check("no alarm while nothing is watched", fx.alarms() == [], fx.alarms())
@@ -515,6 +563,8 @@ def session_main(unpacked):
               fx.api("return await browser.permissions.contains({ permissions: ['notifications'] });") is False
               and not (fx.store("settings").get("settings") or {}).get("notify"))
         fx.open_app()
+        check("the note about Android's own notification setting is not shown on a computer",
+              fx.xjs("return document.getElementById('notifyAndroid').hidden") is True)
         fx.click("#notify")
         check("switching notifications on asks for the permission",
               wait(lambda: (fx.store("settings").get("settings") or {}).get("notify") is True, 5)
@@ -684,6 +734,23 @@ def session_main(unpacked):
         every = st.requests(checks=True)
         check("no check in the whole run carried a cookie", len(every) > 60 and all(r["cookie"] is None for r in every), len(every))
         check("every check was a GET", all(r["method"] == "GET" for r in every))
+
+        # ------------------------------------------- a phone's width
+        q = urlencode({"tab": fx.page_tab_id(), "url": KETTLE, "title": "Blue Kettle - Harbour Shop"})
+        some = (fx.watch(url=GONE) or fx.watches()[0])["id"]  # a row with a problem note
+        phone = {
+            "popup": narrow(fx, "/popup/popup.html?" + q),
+            "dashboard": narrow(fx, "/app/app.html"),
+            "edit form": narrow(fx, "/app/app.html#edit=" + some),
+            "changes page": narrow(fx, "/changes/changes.html?id=" + some),
+        }
+
+        def fits(m):
+            return isinstance(m, dict) and m.get("ready") is True and m.get("width") == 360 and m.get("over", 99) <= 1
+
+        check("at a phone's width (360 px) nothing sticks out sideways: popup, dashboard, edit form, changes page",
+              all(fits(m) for m in phone.values()) and phone["edit form"].get("dialog") is not None
+              and phone["edit form"]["dialog"] <= 1, phone)
     finally:
         fx.quit()
         shutil.rmtree(downloads, ignore_errors=True)
@@ -703,6 +770,12 @@ def session_prompt(unpacked):
         got = wait(lambda: (lambda r: r if r and r.get("text") else None)(fx.popup_read("#hereTitle")), 5)
         check("popup reads the tab through activeTab alone", bool(got) and got["text"] == "Harbour News"
               and (fx.popup_read("#hereUrl") or {}).get("text") == f"{NEWS_HOST}:{PORT}/news", got)
+        # The other sessions lay popup.html out in a tab, where a rule like @media (max-width: 500px) can never match.
+        # In the real panel the viewport is as wide as the popup's body, so such a rule widens the panel: only here.
+        size, inside = real_panel(fx)
+        check("the real toolbar panel is 400 px wide and as tall as what it shows, and nothing in it sticks out",
+              bool(size) and size[0] == 400 and inside.get("width") == 400 and inside.get("body") == 400 and inside.get("scroll") == 400
+              and abs(size[1] - (inside.get("height") or 0)) <= 4, (size, inside))
         fx.popup_press("#addPage")
         p = wait(fx.prompt, 8)
         texts = " | ".join(p["texts"]) if p else ""
@@ -1173,6 +1246,20 @@ def session_tab(unpacked):
         check("the user closes Heron's tab in the middle of a check: the check is put off, and that is no problem of the watch",
               out == {**SAME, "postponed": True} and after["error"] is None and after["lastCheck"] == before["lastCheck"]
               and 0 < after["nextCheck"] - time.time() * 1000 <= 10 * 60000 + 2000, (out, after["error"], after["nextCheck"] - time.time() * 1000))
+
+        # put off again and again: never for ever without a word
+        fx.set_watches(f"for (const w of list) if (w.id === {json.dumps(sid)}) w.putOff = now - 25 * 3600000;")
+        out = fx.api("""
+          const shut = (t) => { browser.tabs.remove(t.id); };
+          browser.tabs.onCreated.addListener(shut);
+          try { return await browser.runtime.sendMessage({ type: "watch:check", id: arguments[0] }); }
+          finally { browser.tabs.onCreated.removeListener(shut); }""", sid)
+        after = fx.by_id(sid)
+        fx.open_app()
+        note = fx.xtext(fx.row(sid, '.note[data-role="error"]')) or ""
+        check("checks in a tab put off for more than a day in a row: still put off, but now the watch's row says so",
+              out == {**SAME, "postponed": True} and (after["error"] or {}).get("code") == "postponed"
+              and after["lastCheck"] == before["lastCheck"] and "more than a day" in note, (out, after["error"], note))
 
         # ------------------------------------------------ one tab at a time
         ids = [x["id"] for x in fx.watches()]

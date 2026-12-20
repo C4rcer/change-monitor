@@ -22,6 +22,7 @@ export const LIMITS = {
   tabQuietMs: 2000, // the saved text, or a first reading, counts once the page has shown it for this long without changing it
   tabPollMs: 350, // pause between two looks at the tab
   tabBlockedMs: 2000, // a finished tab that can not be read is given up after this
+  putOffMs: 24 * 60 * 60 * 1000, // checks in a tab put off for longer than this in a row show on the watch's row
 };
 
 /** Offered in the interval menus, in minutes. */
@@ -29,7 +30,7 @@ export const INTERVALS = [5, 15, 30, 60, 180, 360, 720, 1440, 10080];
 
 export const DEFAULT_SETTINGS = {
   interval: 60,
-  notify: false, // desktop notifications, off until the user switches them on
+  notify: false, // notifications, off until the user switches them on
 };
 
 export const KEYS = {
@@ -62,6 +63,10 @@ export const ERRORS = {
   // Only from checks in a tab:
   signin: { sticky: true, short: "Needs sign-in", text: "The page sent Heron's tab to a sign-in page. Sign in to the site in this Firefox, then check again." },
   offsite: { sticky: true, short: "Can't read", text: "The tab did not end up on a page Heron may read: the address forwards to another site, or it is a download. Open the page to see where it leads, and edit the watch if the address changed." },
+  // Only when every check in a tab has been put off for more than a day in a row (LIMITS.putOffMs):
+  postponed: { sticky: false, short: "Not checked", text: "Heron could not check this page in a tab for more than a day: its tab could not be opened, or was closed before the check was done. It keeps trying." },
+  // "private" comes from Firefox for Android only.
+  private: { sticky: false, short: "Not checked", text: "Heron could not check this page in a tab for more than a day: Firefox was in a private tab, or could not open the tab. It keeps trying." },
 };
 
 /** Problems that checking in a tab can get around, and warnings that it answers. */

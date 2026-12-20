@@ -113,6 +113,8 @@ function watchRow(w, now, state) {
   status.append(el("span", "chip " + st.kind, st.chip), document.createTextNode(st.text));
   if (st.sample) status.append(document.createElement("br"), el("span", "w-sample", st.sample));
   main.append(name, meta);
+  // The watched part, shown only where there are no tooltips (base.css): touch screens.
+  if (w.selector) main.append(el("div", "w-sel", w.selector));
   const cond = normalizeCondition(w.cond);
   if (cond) {
     const held = w.held > 0 ? ` · ${w.held} change${w.held === 1 ? "" : "s"} held back` : "";

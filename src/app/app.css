@@ -36,3 +36,12 @@ ul.card:empty { display: none; }
 dialog { width: min(560px, calc(100vw - 32px)); padding: 18px 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); color: var(--fg); }
 dialog::backdrop { background: rgba(10, 10, 20, .45); }
 #moreAddons .more-list { margin-top: 4px; }
+
+/* A phone, or a very narrow window: a watch's buttons go under its text, and each label above its field. */
+@media (max-width: 600px) {
+  .watch { flex-direction: column; gap: 6px; }
+  .w-main, .w-actions { width: 100%; }
+  .w-actions { flex-wrap: wrap; justify-content: flex-start; }
+  .form .grid { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  .form .grid > label:not(:first-child) { margin-top: 8px; }
+}
